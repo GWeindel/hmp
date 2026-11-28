@@ -21,7 +21,11 @@ The filter needs ``p`` samples before each trial, so the data must be prepared w
 history (``history`` in ``BaseData.crop_reject_epochs``) of at least ``p`` samples.
 
 The noise model starts from a least-squares VAR fitted on the trial data with the history,
-ignoring the signal (``VARNoise.fit``). See ``PatternData`` for the data layout.
+ignoring the signal (``VARNoise.fit``). ``EventModel`` then updates it from the trials: the
+exact least-squares step on the expected second moments of the residual (data minus signal),
+which come from the forward-backward pair counts (``expected_moments``). Alternatively, a VAR
+fitted on the noise-only history alone can be kept fixed (``VARNoise.fit(source="history")``).
+See ``PatternData`` for the data layout.
 """
 
 from dataclasses import dataclass, field, replace
@@ -182,17 +186,24 @@ class VARNoise:
         """Whether coefficients and covariance are set."""
         return self.coefs is not None and self.sigma is not None
 
-    def fit(self, pattern_data: PatternData) -> "VARNoise":
+    def fit(self, pattern_data: PatternData, source: str = "trials") -> "VARNoise":
         """
-        Fit the starting VAR by least squares on the trial data, ignoring the signal.
+        Fit the VAR by least squares, ignoring the signal.
 
-        All trial samples (after the history) enter, with their first lags taken from the
-        history. The order is the one of the model (or the default) and is not re-chosen.
+        With ``source="trials"`` (default) all trial samples enter, with their first lags taken
+        from the history. This is the starting VAR that ``EventModel`` then updates from the
+        trials. With ``source="history"`` only the pre-trial history enters (samples ``order``
+        to ``history - 1`` of each trial, as noise-only data). Use that with
+        ``noise_rounds=0`` in ``EventModel`` to keep a noise model fitted on baselines. The
+        order is the one of the model (or the default) and is not re-chosen.
 
         Parameters
         ----------
         pattern_data : PatternData
-            Data with a pre-trial history (``series``) of at least ``order`` samples.
+            Data with a pre-trial history (``series``) of at least ``order`` samples (more than
+            ``order`` for ``source="history"``).
+        source : str, optional
+            ``"trials"`` or ``"history"``. Default is ``"trials"``.
 
         Returns
         -------
@@ -207,12 +218,21 @@ class VARNoise:
         order = default_order(pattern_data.sfreq) if self.order is None else int(self.order)
         _check_history(pattern_data, order)
         starts, ends = pattern_data.series_bounds()
-        moments, n_samples = lag_moments(pattern_data.series, starts, ends,
-                                         pattern_data.history, order)
+        if source == "trials":
+            moments, n_samples = lag_moments(pattern_data.series, starts, ends,
+                                             pattern_data.history, order)
+        elif source == "history":
+            if pattern_data.history <= order:
+                raise ValueError("A VAR on the history needs more history samples than its "
+                                 f"order ({order}).")
+            moments, n_samples = lag_moments(pattern_data.series, starts,
+                                             starts + pattern_data.history - 1, order, order)
+        else:
+            raise ValueError(f"source must be 'trials' or 'history', got {source!r}.")
         self.order = order
         self.coefs, self.sigma = least_squares_var(moments, n_samples,
                                                    pattern_data.series.shape[1])
-        self.info = {"n_samples": n_samples, "start": "least squares on the trial data"}
+        self.info = {"n_samples": n_samples, "source": source}
         return self
 
     def whitened_template(self, template: np.ndarray) -> np.ndarray:
@@ -366,6 +386,130 @@ class VARNoise:
     def _check_fitted(self):
         if not self.is_fitted:
             raise ValueError("The noise model is not fitted yet, call VARNoise.fit first.")
+
+
+def template_tables(template: np.ndarray, order: int) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Return the template products needed for the expected signal moments.
+
+    With ``b`` the unit-norm template and ``m`` the sample index inside a whitened event,
+    ``c1[k, l, a] = sum_(m < a) b(m - k) b(m - l)`` (one event, lags ``k`` and ``l``) and
+    ``c2[k, l, d, a] = sum_(m < a) b(m - k) b(m - d - l)`` (two events ``d`` apart). The limit
+    ``m < a`` is the trial end, ``a`` being the number of observed samples of the earlier event.
+
+    Parameters
+    ----------
+    template : np.ndarray
+        1D array, the event pattern on the sample grid.
+    order : int
+        VAR order ``p``.
+
+    Returns
+    -------
+    c1 : np.ndarray
+        3D array (p + 1, p + 1, len_event + 1).
+    c2 : np.ndarray
+        4D array (p + 1, p + 1, len_event, len_event + 1).
+    """
+    b = np.asarray(template, float) / np.linalg.norm(template)
+    width = len(b)
+    len_event = width + order
+    # vals[k, m] = b(m - k), zero outside the template
+    vals = np.array([[b[m - k] if 0 <= m - k < width else 0.0 for m in range(len_event)]
+                     for k in range(order + 1 + len_event)])
+    c1 = np.zeros((order + 1, order + 1, len_event + 1))
+    c2 = np.zeros((order + 1, order + 1, len_event, len_event + 1))
+    for k in range(order + 1):
+        for lag in range(order + 1):
+            c1[k, lag, 1:] = np.cumsum(vals[k] * vals[lag])
+            for dist in range(len_event):
+                c2[k, lag, dist, 1:] = np.cumsum(vals[k] * vals[dist + lag])
+    return c1, c2
+
+
+def expected_moments(  # noqa: PLR0913, PLR0914, PLR0917
+    pattern_data: PatternData,
+    eventprobs: np.ndarray,
+    channel_pars: np.ndarray,
+    pair_counts: np.ndarray | None,
+    order: int,
+    tables: tuple | None = None,
+) -> tuple[np.ndarray, int]:
+    """
+    Return the expected lagged second moments of the residual (data minus signal).
+
+    For every trial sample ``t`` let ``z(t) = (r(t), r(t-1), ..., r(t-p))`` with the residual
+    ``r = y - s`` (no signal in the history). This returns ``sum_n sum_t E[z(t) z(t)']`` under
+    the event posterior. It splits into the data part, the data-signal part (from the expected
+    signal) and the signal-signal part, which needs the event probabilities for one event and
+    the expected pair counts for two events closer than one whitened event. These are exactly
+    the pairs of the overlap model, so no sampling is needed. The blocks ``S00``, ``S01`` and
+    ``S11`` of the result give the exact least-squares update of the VAR
+    (``least_squares_var``).
+
+    Parameters
+    ----------
+    pattern_data : PatternData
+        Whitened data (``observed`` and ``series`` are used).
+    eventprobs : np.ndarray
+        3D array (n_trials, max_duration, n_events), event probabilities of every trial.
+    channel_pars : np.ndarray
+        2D array (n_events, n_comp), the topographies.
+    pair_counts : np.ndarray or None
+        Expected pair counts (``pair_counts[order, k, d, a]``), None for a single event.
+    order : int
+        VAR order ``p``.
+    tables : tuple, optional
+        Output of ``template_tables`` (computed if None).
+
+    Returns
+    -------
+    moments : np.ndarray
+        2D array ((p + 1) n_comp, (p + 1) n_comp).
+    n_samples : int
+        Number of trial samples.
+    """
+    c1, c2 = template_tables(pattern_data.template, order) if tables is None else tables
+    b = np.asarray(pattern_data.template, float) / np.linalg.norm(pattern_data.template)
+    width = len(b)
+    len_event = width + order
+    omega = np.asarray(channel_pars, float)
+    n_events, n_comp = omega.shape
+    starts, ends = pattern_data.series_bounds()
+    history = pattern_data.history
+    data_part, n_samples = lag_moments(pattern_data.series, starts, ends, history, order)
+    cross = np.zeros_like(data_part)
+    weights = np.zeros((n_events, len_event + 1))
+    for trial, (start, end) in enumerate(zip(starts, ends)):
+        n_pos = int(pattern_data.durations.values[trial])
+        n_trial = end - start + 1 - history
+        probs = eventprobs[trial, :n_pos].astype(float)
+        expected = np.zeros((n_trial, n_comp))
+        amp = probs @ omega
+        for lag in range(width):
+            expected[lag : lag + n_pos] += b[lag] * amp
+        y = np.asarray(pattern_data.series[start : end + 1], float)
+        z_data = np.concatenate([y[history - k : history - k + n_trial]
+                                 for k in range(order + 1)], axis=1)
+        z_sig = np.zeros((n_trial, (order + 1) * n_comp))
+        for k in range(min(order + 1, n_trial)):
+            z_sig[k:, k * n_comp : (k + 1) * n_comp] = expected[: n_trial - k]
+        cross += z_data.T @ z_sig
+        observed = pattern_data.observed[pattern_data.starts[trial] : pattern_data.ends[trial] + 1]
+        for event in range(n_events):
+            weights[event] += np.bincount(observed, weights=probs[:, event],
+                                          minlength=len_event + 1)
+    signal = np.zeros_like(data_part)
+    for event in range(n_events):
+        lags = np.einsum("kla,a->kl", c1, weights[event])
+        signal += np.kron(lags, np.outer(omega[event], omega[event]))
+    if pair_counts is not None:
+        for pair_order in range(1, n_events):
+            for k in range(n_events - pair_order):
+                lags = np.einsum("klda,da->kl", c2, pair_counts[pair_order, k])
+                outer = np.outer(omega[k], omega[k + pair_order])
+                signal += np.kron(lags, outer) + np.kron(lags.T, outer.T)
+    return data_part - cross - cross.T + signal, n_samples
 
 
 def _check_history(pattern_data: PatternData, order: int):

@@ -5,6 +5,7 @@ hidden multivariate pattern models.
 """
 
 import multiprocessing as mp
+from copy import deepcopy
 from itertools import product
 from typing import Any
 from warnings import warn
@@ -24,6 +25,7 @@ from hmp.distributions import (
 from hmp.estimators.base import BaseEstimator
 from hmp.estimators.em import EMEstimator, worker_estim_probs
 from hmp.models.base import BaseModel
+from hmp.noise import VARNoise, expected_moments, least_squares_var, template_tables
 from hmp.overlap import (
     STATE_LIMIT,
     STATE_WARNING,
@@ -32,7 +34,7 @@ from hmp.overlap import (
     max_pair_order,
     overlap_tables,
 )
-from hmp.patterndata import PatternData
+from hmp.patterndata import PatternData, select_indices
 from hmp.patterns import Pattern
 
 
@@ -120,6 +122,24 @@ class EventModel(BaseModel):
         ``tolerance`` is safe. The default starting topographies are then stored in float64
         instead of float32, because float32 rounding alone can lower the log-likelihood near
         convergence.
+    noise : hmp.noise.VARNoise, optional
+        Noise model (a VAR of fixed order across components, see ``hmp.noise``). If given, the
+        data are whitened with it, the evidence of each event and the overlap of whitened
+        events enter the likelihood exactly, and the noise model is updated from the trials
+        (``noise_rounds``). The data need a pre-trial history of at least the VAR order (see
+        ``history`` in ``BaseData.crop_reject_epochs``). If the noise model is not fitted yet,
+        its starting values come from least squares on the trial data. A fit then costs about
+        ``noise_rounds + 1`` times a fit with a fixed noise model, and each E step more than
+        in current hmp (see ``hmp.overlap`` for the number of states). Default is None
+        (white noise, as in earlier versions).
+    noise_rounds : int, optional
+        Number of noise updates after the first EM fit. Each round computes the expected
+        second moments of the residual from the event posteriors and pair counts, takes the
+        exact least-squares VAR (same order), and refits the event parameters with EM. Each
+        round is an exact maximization step, so the full log-likelihood cannot drop. A drop
+        larger than round-off is counted in ``noise_log["n_assert_fired"]`` (expected 0).
+        Use 0 to keep the noise model fixed (for example one fitted on the pre-trial history
+        with ``VARNoise.fit(source="history")``). Default is 3.
     """
 
     # test hook: keep only overlap pairs up to this many events apart (None = all, the exact model)
@@ -143,6 +163,8 @@ class EventModel(BaseModel):
         distribution: Any = None,
         location_mode: str = "truncate",
         scale_update: str = "mean",
+        noise: Any = None,
+        noise_rounds: int = 3,
     ):
         assert np.issubdtype(type(n_events), np.integer), (
             f"An integer for the number of expected transition events"
@@ -190,6 +212,9 @@ class EventModel(BaseModel):
         self.scale_update = check_scale_update(scale_update)
         # counts of the topography update of the overlap model: "joint", "sweep", "kept"
         self.overlap_diagnostics = {}
+        self.noise = deepcopy(noise)
+        self.noise_rounds = int(noise_rounds)
+        self.noise_log = {}
 
     def _set_locations(self, location):
         """Set minimum distance between successive events."""
@@ -346,6 +371,10 @@ class EventModel(BaseModel):
             the usual attributes, so callers may ignore this return value.
         """
         pattern_data = self._instantiate_data_pattern(data)
+        if self.noise is not None:
+            if not self.noise.is_fitted:
+                self.noise.fit(pattern_data)
+            pattern_data = self.noise.whiten(pattern_data)
         self.n_dims = pattern_data.cross_corr.shape[1]
         self._check_whitened_overlap(pattern_data, verbose)
         self.overlap_diagnostics = {}
@@ -374,6 +403,8 @@ class EventModel(BaseModel):
             )
 
         result = estimator.fit(self, pattern_data, channel_pars, time_pars, groups, cpus)
+        if self.noise is not None and self.noise_rounds > 0:
+            result = self._update_noise(pattern_data, result, groups, estimator, cpus)
 
         self._fitted = True
         self.estimation_result = result
@@ -407,6 +438,8 @@ class EventModel(BaseModel):
             Concatenated event probability arrays for all submodels, indexed by number of events.
         """
         pattern_data = self._instantiate_data_pattern(data)
+        if self.noise is not None:
+            pattern_data = self.noise.whiten(pattern_data)
 
         _, groups, _ = self.group_constructor(pattern_data.durations)
         likelihoods, xreventprobs = self._estim_probs_groups(
@@ -828,6 +861,78 @@ class EventModel(BaseModel):
         """Pmf of one stage exactly as ``location_pdf`` builds it, for a given scale."""
         time_pars = np.tile([self.distribution.shape, scale], (n_stages, 1))
         return self.location_pdf(time_pars, max_duration, n_stages, sfreq, np.float64)[:, stage]
+
+    def full_log_likelihood(self, pattern_data, channel_pars, time_pars, groups=None, cpus=1):  # noqa: PLR0913, PLR0917
+        """
+        Return the full log-likelihood F of whitened data, including the noise-only part.
+
+        hmp's likelihood is a ratio against noise only. With a noise model the noise-only part
+        ``log p0`` depends on the noise parameters, so F = ratio + log p0 is the criterion
+        that the noise update increases and that is comparable between noise models.
+
+        Parameters
+        ----------
+        pattern_data : PatternData
+            Whitened data.
+        channel_pars, time_pars : np.ndarray
+            3D arrays (n_groups, ...) of parameters, as in ``event_probabilities``.
+        groups : np.ndarray, optional
+            Group of each trial. Default is None.
+        cpus : int, optional
+            Number of cores. Default is 1.
+
+        Returns
+        -------
+        float
+            The full log-likelihood, summed over trials.
+        """
+        ratio = self.log_likelihood(pattern_data, channel_pars, time_pars, groups, cpus=cpus)
+        return float(ratio + pattern_data.noise.log_p0(pattern_data).sum())
+
+    def _update_noise(self, pattern_data, result, groups, estimator, cpus):  # noqa: PLR0913, PLR0917
+        """Outer noise rounds: exact least-squares VAR from the trials, then an EM refit."""
+        order = self.noise.order
+        tables = template_tables(pattern_data.template, order)
+        channel_pars, time_pars = result.channel_pars, result.time_pars
+        full = self.full_log_likelihood(pattern_data, channel_pars, time_pars, groups, cpus)
+        log = {"F": [full], "F_after_noise": [], "n_assert_fired": 0,
+               "em_iterations": [int(result.n_iterations)]}
+        for _ in range(self.noise_rounds):
+            moments, n_samples = self._residual_moments(pattern_data, channel_pars, time_pars,
+                                                        groups, tables, cpus)
+            coefs, sigma = least_squares_var(moments, n_samples, pattern_data.cross_corr.shape[1])
+            noise = VARNoise(order=order, coefs=coefs, sigma=sigma,
+                             info={"source": "least squares on the trials"})
+            pattern_data = noise.whiten(pattern_data)
+            after = self.full_log_likelihood(pattern_data, channel_pars, time_pars, groups, cpus)
+            log["F_after_noise"].append(after)
+            # exact ECM block: a drop beyond round-off would be a bug, count it
+            log["n_assert_fired"] += int(after < full - 1e-9 * abs(full))
+            result = estimator.fit(self, pattern_data, channel_pars[None], time_pars[None],
+                                   groups, cpus)
+            channel_pars, time_pars = result.channel_pars, result.time_pars
+            full = self.full_log_likelihood(pattern_data, channel_pars, time_pars, groups, cpus)
+            log["F"].append(full)
+            log["em_iterations"].append(int(result.n_iterations))
+            self.noise = noise
+        self.noise_log = log
+        return result
+
+    def _residual_moments(self, pattern_data, channel_pars, time_pars, groups, tables, cpus):  # noqa: PLR0913, PLR0917
+        """Sum the expected residual moments over the groups (each with its own parameters)."""
+        probs = self.event_probabilities(pattern_data, channel_pars, time_pars, groups,
+                                         cpus=cpus)
+        pairs = probs.attrs.get("pair_counts", {})
+        moments, n_samples = 0.0, 0
+        for cur_group in np.unique(groups):
+            trials = np.where(groups == cur_group)[0]
+            events = self.channel_map[cur_group, :] >= 0
+            sub = select_indices(trials, pattern_data)
+            part, count = expected_moments(
+                sub, probs.values[np.ix_(trials, np.arange(probs.shape[1]), events)],
+                channel_pars[cur_group, events], pairs.get(cur_group), self.noise.order, tables)
+            moments, n_samples = moments + part, n_samples + count
+        return moments, n_samples
 
     def _check_whitened_overlap(self, pattern_data, verbose=False):
         """Report the size of the overlap model, and warn or refuse if it is too large."""
