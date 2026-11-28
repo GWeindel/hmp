@@ -125,7 +125,7 @@ class CumulativeMethod(BaseModel):
         None
         """
         pattern_data = self._instantiate_data_pattern(data)
-    
+
         if kfold > 1:
             cv = KFoldCV(kfold)
             cv.prepare(pattern_data)
