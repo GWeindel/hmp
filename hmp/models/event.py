@@ -24,6 +24,14 @@ from hmp.distributions import (
 from hmp.estimators.base import BaseEstimator
 from hmp.estimators.em import EMEstimator, worker_estim_probs
 from hmp.models.base import BaseModel
+from hmp.overlap import (
+    STATE_LIMIT,
+    STATE_WARNING,
+    count_states,
+    forward_backward,
+    max_pair_order,
+    overlap_tables,
+)
 from hmp.patterndata import PatternData
 from hmp.patterns import Pattern
 
@@ -113,6 +121,9 @@ class EventModel(BaseModel):
         instead of float32, because float32 rounding alone can lower the log-likelihood near
         convergence.
     """
+
+    # test hook: keep only overlap pairs up to this many events apart (None = all, the exact model)
+    _max_pair_order = None
 
     def __init__(  # noqa: PLR0913, PLR0917
         self,
@@ -334,7 +345,7 @@ class EventModel(BaseModel):
         """
         pattern_data = self._instantiate_data_pattern(data)
         self.n_dims = pattern_data.cross_corr.shape[1]
-        self._check_whitened_overlap(pattern_data)
+        self._check_whitened_overlap(pattern_data, verbose)
         n_groups, groups, self.group_labels = self.group_constructor(
             pattern_data.durations, verbose
         )
@@ -801,17 +812,31 @@ class EventModel(BaseModel):
         time_pars = np.tile([self.distribution.shape, scale], (n_stages, 1))
         return self.location_pdf(time_pars, max_duration, n_stages, sfreq, np.float64)[:, stage]
 
-    def _check_whitened_overlap(self, pattern_data):
-        """Warn if whitened events can overlap, which the first-order model leaves out."""
+    def _check_whitened_overlap(self, pattern_data, verbose=False):
+        """Report the size of the overlap model, and warn or refuse if it is too large."""
         if pattern_data.self_terms is None or self.n_events < 2:
             return
         len_event = pattern_data.self_terms.shape[0] - 1
-        min_gap = np.min(self._time_to_samples(self.locations, pattern_data.sfreq)[1:-1])
-        if len_event > min_gap:
-            warn(f"A whitened event lasts {len_event} samples, longer than the minimum distance "
-                 f"between events ({min_gap} samples), so whitened events can overlap. This "
-                 "model leaves the overlap terms out, so its likelihood is approximate.",
-                 stacklevel=3)
+        width = len(pattern_data.template)
+        min_gap = max(int(np.min(self._time_to_samples(self.locations,
+                                                       pattern_data.sfreq)[1:-1])), 1)
+        n_states = count_states(min_gap, width, len_event - width)
+        order = max_pair_order(min_gap, len_event)
+        if verbose:
+            print(f"Overlap model: whitened events last {len_event} samples, events up to "
+                  f"{order} apart can overlap, {n_states} states per time point.")
+        advice = ("Use a smaller VAR order or a larger location (minimum distance between "
+                  "events) to reduce it.")
+        if n_states > STATE_LIMIT:
+            raise ValueError(f"The overlap model needs {n_states} states per time point (limit "
+                             f"{STATE_LIMIT}). " + advice)
+        if n_states > STATE_WARNING:
+            warn(f"The overlap model needs {n_states} states per time point, which is slow. "
+                 + advice, stacklevel=3)
+        if min_gap < width:
+            warn(f"The location ({min_gap} samples) is shorter than the pattern ({width} "
+                 "samples). The likelihood stays valid with the overlap terms, but patterns "
+                 "can overlap in the data and the state count grows.", stacklevel=3)
 
     def _needs_stage_histograms(self):
         """Whether the E step has to return stage-duration histograms."""
@@ -920,6 +945,10 @@ class EventModel(BaseModel):
         dtype = pattern_data.cross_corr.dtype
         if max_duration is None:
             max_duration = np.max(durations)
+        if pattern_data.self_terms is not None and n_events >= 2:
+            return self._estim_probs_overlap(
+                pattern_data, channel_pars, time_pars, starts, ends, int(max_duration)
+            )
         if pattern_data.self_terms is None:
             gains = np.zeros((cross_corr.shape[0], n_events), dtype=dtype)
             for i in range(cross_corr.shape[1]):
@@ -999,6 +1028,37 @@ class EventModel(BaseModel):
             )
         eventprobs = eventprobs.transpose((1, 0, 2))
         return [likelihood, eventprobs, trial_likelihood, stats]
+
+    def _estim_probs_overlap(  # noqa: PLR0913, PLR0917
+        self, pattern_data, channel_pars, time_pars, starts, ends, max_duration
+    ):
+        """Estimate probabilities with a noise model, including every overlapping pair.
+
+        This is the E step of the overlap model (issue #262): the exact-state forward-backward
+        of ``hmp.overlap``, with the whitened evidence of each event and the overlap factor of
+        every pair of events closer than one whitened event. Returns the same list as
+        ``estim_probs``, with the stage-duration histograms (``"stage_hist"``) and the expected
+        pair counts (``"pair_counts"``, see ``hmp.overlap.forward_backward_reference``) in the
+        statistics.
+        """
+        if pattern_data.noise is None:
+            raise ValueError("Whitened data need the noise model that whitened them.")
+        n_events = channel_pars.shape[0]
+        durations = ends - starts + 1
+        channel_pars = np.asarray(channel_pars, dtype=np.float64)
+        log_ev = np.zeros((len(starts), max_duration, n_events))
+        for row, (start, end) in enumerate(zip(starts, ends)):
+            log_ev[row, : end - start + 1] = whitened_log_evidence(
+                pattern_data.cross_corr[start : end + 1], pattern_data.observed[start : end + 1],
+                pattern_data.self_terms, channel_pars)
+        pmf = self.location_pdf(time_pars, max_duration, n_events + 1, pattern_data.sfreq,
+                                np.float64)
+        cross = pattern_data.noise.cross_terms(pattern_data.template)
+        xs = overlap_tables(cross, channel_pars, self._max_pair_order)
+        res = forward_backward(log_ev, durations, [pmf[:, j] for j in range(n_events + 1)], xs,
+                               len(pattern_data.template), pattern_data.self_terms.shape[0] - 1)
+        stats = {"stage_hist": res["hist"].T, "pair_counts": res["pairs"]}
+        return [float(np.sum(res["ll"])), res["gamma"], res["ll"], stats]
 
     def chunked_estim_probs(
         self,
@@ -1178,10 +1238,10 @@ class EventModel(BaseModel):
         all_xreventprobs.attrs["group_lkh"] = np.array(likelihood)
         all_xreventprobs.attrs["trial_lkh"] = trial_likelihood
         all_xreventprobs.attrs["group_labels"] = self.group_labels
-        if self._needs_stage_histograms():
-            all_xreventprobs.attrs["stage_hist"] = {
-                cur_group: likes_events_group[cur_group][3]["stage_hist"]
-                for cur_group in data_groups
+        # extra E-step statistics, per group (stage histograms, pair counts)
+        for key in likes_events_group[data_groups[0]][3]:
+            all_xreventprobs.attrs[key] = {
+                cur_group: likes_events_group[cur_group][3][key] for cur_group in data_groups
             }
 
         return [likelihood.sum(), all_xreventprobs]

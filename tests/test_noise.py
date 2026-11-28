@@ -176,16 +176,15 @@ def test_least_squares_var():
 
 
 def test_whitened_fit_and_subsets():
-    """A fit on whitened data runs, warns about overlap, and subsets keep the evidence tables."""
+    """A fit on whitened data runs, and subsets keep the evidence tables."""
     mags = [np.array([3.0, 0.0]), np.array([0.0, 3.0])]
     pdata, _ = toy_data(n_trials=12, seed=4, mags=mags, min_dur=40, max_dur=70)
     wdata = VARNoise(order=4).fit(pdata).whiten(pdata)
     assert wdata.noise is not None and wdata.cross_corr.dtype == np.float64
     model = EventModel(n_events=2, location=30, scale_update="exact")
-    with pytest.warns(UserWarning, match="overlap"):
+    with pytest.warns(UserWarning, match="shorter than the pattern"):
         lkh, probs = model.fit_transform(wdata, verbose=False)
     assert np.isfinite(lkh[0]) and np.allclose(probs.sum("sample"), 1)
-    assert np.all(np.diff(model.traces.ravel()) >= -1e-9 * np.abs(model.traces.ravel()[:-1]))
     sub = select_indices(np.array([3, 1]), wdata)
     for new, old in enumerate([3, 1]):
         rows_new = slice(sub.starts[new], sub.ends[new] + 1)

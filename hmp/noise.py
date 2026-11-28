@@ -28,6 +28,7 @@ from dataclasses import dataclass, field, replace
 
 import numpy as np
 
+from hmp.overlap import cross_terms
 from hmp.patterndata import PatternData
 
 
@@ -174,6 +175,7 @@ class VARNoise:
     coefs: np.ndarray | None = None
     sigma: np.ndarray | None = None
     info: dict = field(default_factory=dict)
+    _cache: dict = field(default_factory=dict, repr=False, compare=False)
 
     @property
     def is_fitted(self) -> bool:
@@ -243,6 +245,28 @@ class VARNoise:
                     filt = filt - b[lag - k] * self.coefs[k - 1]
             whitened[lag] = sigma_isqrt @ filt
         return whitened
+
+    def cross_terms(self, template: np.ndarray) -> np.ndarray:
+        """
+        Return the overlap matrices of two whitened events (see ``hmp.overlap.cross_terms``).
+
+        The result is cached until the coefficients change.
+
+        Parameters
+        ----------
+        template : np.ndarray
+            1D array, the event pattern on the sample grid.
+
+        Returns
+        -------
+        np.ndarray
+            4D array (len_event + 1, len_event, n_comp, n_comp).
+        """
+        key = (np.asarray(template, float).tobytes(), self.coefs.tobytes(), self.sigma.tobytes())
+        if self._cache.get("key") != key:
+            self._cache["key"] = key
+            self._cache["cross"] = cross_terms(self.whitened_template(template))
+        return self._cache["cross"]
 
     def innovations(self, series: np.ndarray, history: int) -> np.ndarray:
         """

@@ -68,6 +68,14 @@ Noise model module
    :show-inheritance:
    :undoc-members:
 
+Overlap model module
+--------------------
+
+.. automodule:: hmp.overlap
+   :members:
+   :show-inheritance:
+   :undoc-members:
+
 Visualization module
 ---------------
 
