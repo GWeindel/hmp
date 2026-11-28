@@ -41,6 +41,15 @@ class PatternData:
         history, then every sample that an event window can cover. An event at position ``t``
         of the trial covers ``series[history + t : history + t + len(template)]``, so that
         ``cross_corr[t]`` equals that window times ``template``. See ``series_bounds``.
+    observed : np.ndarray or None
+        Only for whitened data (``hmp.noise.VARNoise.whiten``), else None. For every row of
+        ``cross_corr``, the number of samples of the whitened event that fall inside the trial.
+    self_terms : np.ndarray or None
+        Only for whitened data, else None. 3D array (len_event + 1, n_comp, n_comp) with the
+        cumulative sums of ``D_l' D_l``, so that the self term of an event at a row with
+        ``observed == a`` is ``self_terms[a]``.
+    noise : object or None
+        Only for whitened data, else None. The noise model that whitened the data.
     """
 
     durations: xr.DataArray
@@ -52,6 +61,9 @@ class PatternData:
     cross_corr: np.ndarray
     history: int = 0
     series: np.ndarray | None = None
+    observed: np.ndarray | None = None
+    self_terms: np.ndarray | None = None
+    noise: object | None = None
 
     @classmethod
     def from_basedata(cls,
@@ -186,6 +198,7 @@ class PatternData:
             self.ends = selected.ends
             self.cross_corr = selected.cross_corr
             self.series = selected.series
+            self.observed = selected.observed
             return self
         return selected
 
@@ -370,6 +383,11 @@ def select_indices(
     selected_cross_corr = np.vstack(
         [pattern_data.cross_corr[pattern_data.starts[i]:pattern_data.ends[i]+1, :] for i in indices]
     )
+    selected_observed = None
+    if pattern_data.observed is not None:
+        selected_observed = np.concatenate(
+            [pattern_data.observed[pattern_data.starts[i]:pattern_data.ends[i]+1] for i in indices]
+        )
     selected_series = None
     if pattern_data.series is not None:
         s_starts, s_ends = pattern_data.series_bounds()
@@ -384,5 +402,8 @@ def select_indices(
                                              template = pattern_data.template,
                                              cross_corr = selected_cross_corr,
                                              history = pattern_data.history,
-                                             series = selected_series)
+                                             series = selected_series,
+                                             observed = selected_observed,
+                                             self_terms = pattern_data.self_terms,
+                                             noise = pattern_data.noise)
     return selected_pattern_data

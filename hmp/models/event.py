@@ -334,6 +334,7 @@ class EventModel(BaseModel):
         """
         pattern_data = self._instantiate_data_pattern(data)
         self.n_dims = pattern_data.cross_corr.shape[1]
+        self._check_whitened_overlap(pattern_data)
         n_groups, groups, self.group_labels = self.group_constructor(
             pattern_data.durations, verbose
         )
@@ -640,6 +641,8 @@ class EventModel(BaseModel):
         ep = eventprobs[subset_epochs]  # (n_sub, max_dur, n_events)
         # mean over trials of sum over samples: (n_events, n_dims)
         channel_pars = np.einsum("tse,tsc->ec", ep, data).astype(np.float64) / len(subset_epochs)
+        if pattern_data.self_terms is not None:
+            channel_pars = whitened_topographies(pattern_data, ep, subset_epochs)
         if self.scale_update == "exact":
             time_pars = self.exact_scale_parameters(
                 pattern_data, eventprobs, subset_epochs, stage_hist
@@ -798,6 +801,18 @@ class EventModel(BaseModel):
         time_pars = np.tile([self.distribution.shape, scale], (n_stages, 1))
         return self.location_pdf(time_pars, max_duration, n_stages, sfreq, np.float64)[:, stage]
 
+    def _check_whitened_overlap(self, pattern_data):
+        """Warn if whitened events can overlap, which the first-order model leaves out."""
+        if pattern_data.self_terms is None or self.n_events < 2:
+            return
+        len_event = pattern_data.self_terms.shape[0] - 1
+        min_gap = np.min(self._time_to_samples(self.locations, pattern_data.sfreq)[1:-1])
+        if len_event > min_gap:
+            warn(f"A whitened event lasts {len_event} samples, longer than the minimum distance "
+                 f"between events ({min_gap} samples), so whitened events can overlap. This "
+                 "model leaves the overlap terms out, so its likelihood is approximate.",
+                 stacklevel=3)
+
     def _needs_stage_histograms(self):
         """Whether the E step has to return stage-duration histograms."""
         return self.scale_update == "exact" and not isinstance(self.distribution, Gamma)
@@ -905,15 +920,22 @@ class EventModel(BaseModel):
         dtype = pattern_data.cross_corr.dtype
         if max_duration is None:
             max_duration = np.max(durations)
-        gains = np.zeros((cross_corr.shape[0], n_events), dtype=dtype)
-        for i in range(cross_corr.shape[1]):
-            # computes the gains, i.e. congruence between the pattern shape
-            # and the data given the magnitudes of the sensors
-            gains = (
-                gains
-                + cross_corr[:, i][np.newaxis].T * channel_pars[:, i]
-                - channel_pars[:, i] ** 2 / 2
-            )
+        if pattern_data.self_terms is None:
+            gains = np.zeros((cross_corr.shape[0], n_events), dtype=dtype)
+            for i in range(cross_corr.shape[1]):
+                # computes the gains, i.e. congruence between the pattern shape
+                # and the data given the magnitudes of the sensors
+                gains = (
+                    gains
+                    + cross_corr[:, i][np.newaxis].T * channel_pars[:, i]
+                    - channel_pars[:, i] ** 2 / 2
+                )
+        else:
+            # whitened evidence (noise model): omega' h(t) - 0.5 omega' E(t) omega
+            observed = np.concatenate([pattern_data.observed[s : e + 1]
+                                       for s, e in zip(starts, ends)])
+            gains = whitened_log_evidence(cross_corr, observed, pattern_data.self_terms,
+                                          channel_pars)
         gains = np.exp(gains)
         probs = np.zeros([max_duration, n_trials, n_events], dtype=dtype)  # prob per trial
         probs_b = np.zeros(
@@ -1344,3 +1366,75 @@ class EventModel(BaseModel):
                 print(str(cnt) + ": ", self.time_map[cnt, :])
 
         return n_groups, groups, glabels
+
+
+def whitened_log_evidence(
+    evidence: np.ndarray, observed: np.ndarray, self_terms: np.ndarray, channel_pars: np.ndarray
+) -> np.ndarray:
+    """
+    Compute the log-evidence of every event at every sample for whitened data.
+
+    This is the per-event term of the log-likelihood with a noise model,
+    ``omega_i' h(t) - 0.5 omega_i' E(t) omega_i``, with ``E(t) = self_terms[observed[t]]``.
+    It replaces hmp's ``omega' x(t) - 0.5 omega' omega`` (white noise).
+
+    Parameters
+    ----------
+    evidence : np.ndarray
+        2D array (n_samples, n_comp), whitened evidence ``h``.
+    observed : np.ndarray
+        1D integer array (n_samples,), number of whitened-event samples inside the trial.
+    self_terms : np.ndarray
+        3D array (len_event + 1, n_comp, n_comp), cumulative sums of ``D_l' D_l``.
+    channel_pars : np.ndarray
+        2D array (n_events, n_comp), the topographies.
+
+    Returns
+    -------
+    np.ndarray
+        2D array (n_samples, n_events).
+    """
+    quad = np.einsum("ic,lcd,id->li", channel_pars, self_terms, channel_pars)
+    return evidence @ channel_pars.T - 0.5 * quad[observed]
+
+
+def whitened_topographies(
+    pattern_data: PatternData, eventprobs: np.ndarray, subset_epochs: np.ndarray
+) -> np.ndarray:
+    """
+    Update the topographies for whitened data (exact M step, no overlap terms).
+
+    Maximizes ``sum_t gamma_i(t) [omega_i' h(t) - 0.5 omega_i' E(t) omega_i]`` for each event,
+    which gives ``omega_i = (sum gamma_i E)^-1 sum gamma_i h``. With white noise ``E`` is the
+    identity and this is hmp's average of the evidence.
+
+    Parameters
+    ----------
+    pattern_data : PatternData
+        Whitened data (see ``hmp.noise.VARNoise.whiten``).
+    eventprobs : np.ndarray
+        3D array (n_trials, max_duration, n_events), event probabilities of the trials in
+        ``subset_epochs`` (in that order).
+    subset_epochs : np.ndarray
+        Indices of the trials.
+
+    Returns
+    -------
+    np.ndarray
+        2D array (n_events, n_comp).
+    """
+    n_events = eventprobs.shape[2]
+    n_comp = pattern_data.cross_corr.shape[1]
+    len_event = pattern_data.self_terms.shape[0] - 1
+    num = np.zeros((n_events, n_comp))
+    weights = np.zeros((n_events, len_event + 1))
+    for row, trial in enumerate(subset_epochs):
+        start, end = pattern_data.starts[trial], pattern_data.ends[trial]
+        probs = eventprobs[row, : end - start + 1].astype(np.float64)
+        num += probs.T @ pattern_data.cross_corr[start : end + 1]
+        observed = pattern_data.observed[start : end + 1]
+        for event in range(n_events):
+            weights[event] += np.bincount(observed, weights=probs[:, event],
+                                          minlength=len_event + 1)
+    den = np.einsum("ia,acd->icd", weights, pattern_data.self_terms)
+    return np.stack([np.linalg.solve(den[i], num[i]) for i in range(n_events)])

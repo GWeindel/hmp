@@ -60,6 +60,14 @@ PatternData module
    :show-inheritance:
    :undoc-members:
 
+Noise model module
+--------------------
+
+.. automodule:: hmp.noise
+   :members:
+   :show-inheritance:
+   :undoc-members:
+
 Visualization module
 ---------------
 
