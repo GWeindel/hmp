@@ -13,6 +13,7 @@ import numpy as np
 import xarray as xr
 
 from hmp.basedata import BaseData
+from hmp.distributions import check_location_mode, renormalize_pmf
 from hmp.estimators.base import BaseEstimator
 from hmp.estimators.em import EMEstimator, worker_estim_probs
 from hmp.models.base import BaseModel
@@ -75,6 +76,19 @@ class EventModel(BaseModel):
     distribution : str
         Probability distribution for the by-trial onset of stages can be
         one of 'gamma','lognormal','wald', or 'weibull'
+    location_mode : str, optional
+        How the location (the minimum duration of a stage) enters the stage-duration pmf.
+        ``"truncate"`` (default, unchanged from earlier versions) sets the probability of
+        durations shorter than the location to zero and keeps the other probabilities as they
+        are. The pmf of a stage with a location then sums to less than 1.
+        ``"renormalize"`` also sets these probabilities to zero and then rescales the pmf so that
+        it sums to 1. Use it when the log-likelihood is compared between models with different
+        numbers of events (for example in leave-one-out cross-validation). The truncated pmf
+        adds ``log(1 - c)`` to the log-likelihood for every stage with a location in every
+        trial, with ``c`` the probability mass below the location. This penalty grows with
+        the number of events and with shorter stages, so it favors models with fewer events.
+        Only stages with a location above zero are affected (by default all stages except the
+        first and the last). The cost is the same as for ``"truncate"``.
     """
 
     def __init__(  # noqa: PLR0913, PLR0917
@@ -93,6 +107,7 @@ class EventModel(BaseModel):
         starting_points: int = 1,
         max_duration: float = None,
         distribution: Any = None,
+        location_mode: str = "truncate",
     ):
         assert np.issubdtype(type(n_events), np.integer), (
             f"An integer for the number of expected transition events"
@@ -136,6 +151,7 @@ class EventModel(BaseModel):
         self.grouping_dict = grouping_dict
         self.time_map = np.zeros((1, self.n_events + 1)) if time_map is None else time_map
         self.channel_map = np.zeros((1, self.n_events)) if channel_map is None else channel_map
+        self.location_mode = check_location_mode(location_mode)
 
     def _set_locations(self, location):
         """Set minimum distance between successive events."""
@@ -995,6 +1011,9 @@ class EventModel(BaseModel):
                     ],
                 )
             )
+        if self.location_mode == "renormalize":
+            cut = locations_samples > 0  # stages without a location already sum to 1
+            pmf[:, cut] = renormalize_pmf(pmf[:, cut])
         return pmf
 
     def distribution_pdf(self, shape: float, scale: float, max_duration: int) -> np.ndarray:

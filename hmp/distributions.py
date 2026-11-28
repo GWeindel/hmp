@@ -264,3 +264,59 @@ class Weibull():
             The calculated scale parameter.
         """
         return mean / self.gamma_func(1 + 1 / self.shape)
+
+
+# Ways in which the minimum stage duration (the location) enters a stage pmf
+LOCATION_MODES = ("truncate", "renormalize")
+
+
+def renormalize_pmf(pmf: np.ndarray) -> np.ndarray:
+    """
+    Rescale each column of a stage-duration pmf so that it sums to 1.
+
+    This turns the truncated pmf (durations shorter than the location set to zero) into the
+    renormalized pmf ``g(d) * 1[d >= location] / (1 - c)``, where ``c`` is the probability mass
+    of the durations below the location. Only a pmf that sums to 1 gives a valid likelihood.
+    Columns that sum to zero (for example when the location is longer than the longest trial)
+    are returned as zeros.
+
+    Parameters
+    ----------
+    pmf : np.ndarray
+        2D array (max_duration, n_stages), one stage-duration pmf per column.
+
+    Returns
+    -------
+    np.ndarray
+        Array of the same shape and dtype in which every non-zero column sums to 1.
+    """
+    totals = pmf.sum(axis=0, keepdims=True)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        out = np.where(totals > 0, pmf / totals, 0)
+    return out.astype(pmf.dtype, copy=False)
+
+
+def check_location_mode(location_mode: str) -> str:
+    """
+    Check that a location mode is known and return it.
+
+    Parameters
+    ----------
+    location_mode : str
+        One of ``LOCATION_MODES`` (``"truncate"`` or ``"renormalize"``).
+
+    Returns
+    -------
+    str
+        The checked location mode.
+
+    Raises
+    ------
+    ValueError
+        If ``location_mode`` is not one of ``LOCATION_MODES``.
+    """
+    if location_mode not in LOCATION_MODES:
+        raise ValueError(
+            f"location_mode must be one of {LOCATION_MODES}, got {location_mode!r}."
+        )
+    return location_mode
