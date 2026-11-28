@@ -296,7 +296,8 @@ def _transition_tables(pmfs, xs, n_pos, width, len_event, states):  # noqa: PLR0
 
 
 def forward_backward_reference(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915, PLR0917
-    log_evidence, n_pos, pmfs, xs, width, len_event, posteriors=True, tables=None
+    log_evidence, n_pos, pmfs, xs, width, len_event, posteriors=True, tables=None,
+    keep_forward=False,
 ):
     """
     Run the exact-state forward-backward step (numpy reference implementation).
@@ -323,6 +324,9 @@ def forward_backward_reference(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915, PLR
         Whether to compute the event probabilities and expected counts. Default is True.
     tables : tuple, optional
         ``(states, far, short, n_obs)`` built for at least max_pos positions. Default is None.
+    keep_forward : bool, optional
+        Also return the scaled forward values and the transition tables (``alpha``, ``far``,
+        ``short``, ``p_last``), as needed by ``sample_event_times``. Default is False.
 
     Returns
     -------
@@ -379,6 +383,8 @@ def forward_backward_reference(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915, PLR
         c_end = (alpha[n_events - 1].sum(2) * p_last).sum(1)
         ll = log_c + np.log(c_end) + peak.sum(1)
     out = {"ll": ll, "states": states}
+    if keep_forward:
+        out.update(alpha=alpha, far=far_t, short=short_t, p_last=p_last)
     if not posteriors:
         return out
     ok = np.isfinite(ll)
@@ -844,3 +850,110 @@ def forward_backward(  # noqa: PLR0913, PLR0917
     if posteriors:
         out.update(gamma=gamma, hist=hist, pairs=pairs)
     return out
+
+
+def sample_event_times(  # noqa: PLR0913, PLR0914, PLR0917
+    log_evidence, n_pos, pmfs, xs, width, len_event, n_draws=100, rng=None, n_buckets=24
+):
+    """
+    Draw event times of every trial given the parameters (forward filtering, backward sampling).
+
+    The draws come from ``p(event times | data, RT)`` of the exact model, with every overlapping
+    pair in the state. The last event is drawn from its forward values times the last stage pmf,
+    then each earlier event given the later ones, with weights from the forward values and the
+    transition (stage pmf and overlap factors). This is sampling of the event times given fixed
+    (fitted) parameters. It is not a Bayesian posterior of the parameters, so the uncertainty of
+    the parameters themselves is not included.
+
+    Parameters
+    ----------
+    log_evidence, n_pos, pmfs, xs, width, len_event :
+        As in ``forward_backward_reference``.
+    n_draws : int, optional
+        Number of draws per trial. Default is 100.
+    rng : np.random.Generator, optional
+        Random generator. Default is None (a new one with seed 0).
+    n_buckets : int, optional
+        Trials are processed in this many groups of similar length. Default is 24.
+
+    Returns
+    -------
+    np.ndarray
+        3D integer array (n_trials, n_draws, n_events), the drawn start sample of every event
+        (same positions as the event probabilities).
+    """
+    rng = np.random.default_rng(0) if rng is None else rng
+    n_pos = np.asarray(n_pos)
+    n_trials, _, n_events = log_evidence.shape
+    times = np.zeros((n_trials, n_draws, n_events), int)
+
+    def draw(weights):
+        """One index per draw from non-negative weights (..., n_choices)."""
+        cum = np.cumsum(weights, -1)
+        u = rng.random(cum.shape[:-1]) * cum[..., -1]
+        return np.minimum((cum < u[..., None]).sum(-1), weights.shape[-1] - 1)
+
+    order = np.argsort(n_pos, kind="stable")
+    for bucket in np.array_split(order, min(n_buckets, n_trials)):
+        if len(bucket) == 0:
+            continue
+        size = int(n_pos[bucket].max())
+        n_b = len(bucket)
+        states = ExactStates(pmfs, len_event, size)
+        tables = (states, *_transition_tables(pmfs, xs, size, width, len_event, states))
+        res = forward_backward_reference(log_evidence[bucket, :size], n_pos[bucket], pmfs, xs,
+                                         width, len_event, posteriors=False, tables=tables,
+                                         keep_forward=True)
+        alpha, far_t, short_t = res["alpha"], res["far"], res["short"]
+        n_states, far = states.n_states, states.far
+        gap_index = {g: i for i, g in enumerate(states.short_gaps)}
+        newest = np.array([t[0] if t else 0 for t in states.states], int)
+        newest_index = np.array([gap_index.get(int(t[0]), 0) if t else 0
+                                 for t in states.states], int)
+        weights = (alpha[n_events - 1] * res["p_last"][:, :, None]).reshape(n_b, 1, -1)
+        idx = draw(np.repeat(weights, n_draws, 1))
+        u_j, s_j = idx // n_states, idx % n_states
+        rev = np.zeros((n_b, n_draws, n_events), int)
+        rev[:, :, n_events - 1] = u_j
+        positions = np.arange(size)
+        for event in range(n_events - 1, 0, -1):
+            is_far = s_j == far
+            prev = alpha[event - 1][:, None, :, :]
+            fac_far = far_t[event][:, u_j].transpose(1, 2, 0)
+            gap = newest[s_j]
+            gap_i = newest_index[s_j]
+            if states.short_gaps:
+                fac_short = short_t[event][gap_i, :, u_j]
+                fac_short = np.where(states.target[gap_i] == s_j[..., None], fac_short, 0.0)
+            else:
+                fac_short = np.zeros((n_b, n_draws, n_states))
+            at_gap = positions[None, None, :] == (u_j + gap)[..., None]
+            fac = np.where(is_far[..., None, None], fac_far[..., None],
+                           at_gap[..., None] * fac_short[:, :, None, :])
+            idx = draw((prev * fac).reshape(n_b, n_draws, size * n_states))
+            u_j, s_j = idx // n_states, idx % n_states
+            rev[:, :, event - 1] = u_j
+        times[bucket] = n_pos[bucket][:, None, None] - 1 - rev
+    return times
+
+
+def stage_durations(event_times: np.ndarray, n_pos: np.ndarray) -> np.ndarray:
+    """
+    Return the stage durations of drawn event times.
+
+    Parameters
+    ----------
+    event_times : np.ndarray
+        3D array (n_trials, n_draws, n_events), as from ``sample_event_times``.
+    n_pos : np.ndarray
+        Number of possible event positions of each trial.
+
+    Returns
+    -------
+    np.ndarray
+        3D array (n_trials, n_draws, n_events + 1): first stage, the gaps, and the last stage
+        (``n_pos - 1`` minus the last event time).
+    """
+    gaps = np.diff(event_times, axis=2)
+    last = np.asarray(n_pos)[:, None, None] - 1 - event_times[:, :, -1:]
+    return np.concatenate([event_times[:, :, :1], gaps, last], axis=2)

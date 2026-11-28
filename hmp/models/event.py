@@ -33,6 +33,7 @@ from hmp.overlap import (
     forward_backward,
     max_pair_order,
     overlap_tables,
+    sample_event_times,
 )
 from hmp.patterndata import PatternData, select_indices
 from hmp.patterns import Pattern
@@ -939,6 +940,77 @@ class EventModel(BaseModel):
                 channel_pars[cur_group, events], pairs.get(cur_group), self.noise.order, tables)
             moments, n_samples = moments + part, n_samples + count
         return moments, n_samples
+
+    def sample_event_times(self, data: Any, n_draws: int = 100, seed: int | None = None):
+        """
+        Draw the event times of every trial from the fitted model (backward sampling).
+
+        The draws follow the joint distribution of all event times of a trial given its data,
+        its response time and the fitted parameters, including the overlap of whitened events
+        when a noise model is used. Use them for the uncertainty of any per-trial quantity, for
+        example the duration of a stage in a trial or its correlation with the response time.
+        Marginal event probabilities (``transform``) cannot give that, because consecutive
+        events are not independent. This is sampling of event times given the fitted
+        parameters, not a Bayesian posterior of the parameters: the uncertainty of the
+        parameters themselves is not included.
+
+        Parameters
+        ----------
+        data : PatternData or BaseData
+            The data, prepared as for ``transform``.
+        n_draws : int, optional
+            Number of draws per trial. Default is 100.
+        seed : int, optional
+            Seed of the random generator. Default is None.
+
+        Returns
+        -------
+        xr.DataArray
+            Drawn start sample of every event, dimensions ("trial", "draw", "event"), with the
+            trial coordinates of the data. ``hmp.overlap.stage_durations`` turns them into
+            stage durations.
+        """
+        self._check_fitted("sample event times")
+        pattern_data = self._instantiate_data_pattern(data)
+        if self.noise is not None:
+            pattern_data = self.noise.whiten(pattern_data)
+        _, groups, _ = self.group_constructor(pattern_data.durations)
+        rng = np.random.default_rng(seed)
+        out = np.zeros((len(pattern_data.starts), n_draws, self.n_events), int)
+        for cur_group in np.unique(groups):
+            trials = np.where(groups == cur_group)[0]
+            events = self.channel_map[cur_group, :] >= 0
+            channel_pars = np.asarray(self.channel_pars[cur_group, events], float)
+            time_pars = self.time_pars[cur_group, self.time_map[cur_group, :] >= 0]
+            starts, ends = pattern_data.starts[trials], pattern_data.ends[trials]
+            n_pos = ends - starts + 1
+            max_dur = int(n_pos.max())
+            log_ev = np.zeros((len(trials), max_dur, len(channel_pars)))
+            for row, (start, end) in enumerate(zip(starts, ends)):
+                rows = slice(start, end + 1)
+                if pattern_data.self_terms is None:
+                    cc = np.asarray(pattern_data.cross_corr[rows], float)
+                    log_ev[row, : end - start + 1] = (
+                        cc @ channel_pars.T - 0.5 * np.sum(channel_pars**2, axis=1))
+                else:
+                    log_ev[row, : end - start + 1] = whitened_log_evidence(
+                        pattern_data.cross_corr[rows], pattern_data.observed[rows],
+                        pattern_data.self_terms, channel_pars)
+            pmf = self.location_pdf(time_pars, max_dur, len(time_pars), pattern_data.sfreq,
+                                    np.float64)
+            if pattern_data.self_terms is None:
+                xs, len_event = {}, len(pattern_data.template)
+            else:
+                cross = pattern_data.noise.cross_terms(pattern_data.template)
+                xs = overlap_tables(cross, channel_pars, self._max_pair_order)
+                len_event = pattern_data.self_terms.shape[0] - 1
+            drawn = sample_event_times(log_ev, n_pos, [pmf[:, j] for j in range(len(time_pars))],
+                                       xs, len(pattern_data.template), len_event, n_draws, rng)
+            out[np.ix_(trials, np.arange(n_draws), np.where(events)[0])] = drawn
+        return xr.DataArray(out, dims=("trial", "draw", "event"),
+                            coords={"trial": pattern_data.durations.trial.values,
+                                    "draw": np.arange(n_draws),
+                                    "event": np.arange(self.n_events)})
 
     def _check_whitened_overlap(self, pattern_data, verbose=False):
         """Report the size of the overlap model, and warn or refuse if it is too large."""
