@@ -31,6 +31,16 @@ class PatternData:
         Values for the pattern used for the cross-correlation.
     cross_corr : np.ndarray
         Cross-correlation values between the data and a given pattern.
+    history : int
+        Number of pre-trial samples kept in ``series`` before the first possible event of each
+        trial. Default is 0.
+    series : np.ndarray or None
+        The component time series of every trial, stacked over trials, or None (default).
+        Only kept when a pre-trial history is requested, for a noise model. Trial ``n`` has
+        ``history + durations[n] + len(template) - 1`` samples: ``history`` samples of filter
+        history, then every sample that an event window can cover. An event at position ``t``
+        of the trial covers ``series[history + t : history + t + len(template)]``, so that
+        ``cross_corr[t]`` equals that window times ``template``. See ``series_bounds``.
     """
 
     durations: xr.DataArray
@@ -40,6 +50,8 @@ class PatternData:
     pattern: Pattern
     template: np.ndarray
     cross_corr: np.ndarray
+    history: int = 0
+    series: np.ndarray | None = None
 
     @classmethod
     def from_basedata(cls,
@@ -86,6 +98,13 @@ class PatternData:
                                        offset_start, offset_end)
         cross_corr = cross_corr.astype(dtype)
 
+        # Component time series with pre-trial history, for a noise model
+        history = int(np.rint(data.attrs.get("history", 0) * data.sfreq))
+        series = None
+        if history > 0:
+            series = trial_series(data.values, durations, offset_start, history,
+                                  len(template)).astype(dtype)
+
         # Formatting durations with metadata, starts and ends
         boundaries = durations.cumsum().astype(int)
         # boundaries = boundaries[np.r_[True, np.diff(boundaries) > 1]]
@@ -104,7 +123,28 @@ class PatternData:
         durations.attrs["sfreq"] = data.sfreq
         return cls(durations=durations, starts=starts, ends=ends,
                     cross_corr=cross_corr, pattern=pattern, template=template,
-                    sfreq=data.sfreq)
+                    sfreq=data.sfreq, history=history, series=series)
+
+    def series_bounds(self) -> tuple[np.ndarray, np.ndarray]:
+        """
+        Return the first and last row of each trial in ``series``.
+
+        Returns
+        -------
+        tuple of np.ndarray
+            Start and end indices (inclusive) of each trial in ``series``.
+
+        Raises
+        ------
+        ValueError
+            If the object holds no series (no pre-trial history was kept).
+        """
+        if self.series is None:
+            raise ValueError("No series stored. Keep a pre-trial history with the `history` "
+                             "argument of BaseData.crop_reject_epochs.")
+        lengths = self.history + self.durations.values.astype(int) + len(self.template) - 1
+        ends = np.cumsum(lengths) - 1
+        return ends - lengths + 1, ends
 
 
     def select_coord(self,
@@ -145,6 +185,7 @@ class PatternData:
             self.starts = selected.starts
             self.ends = selected.ends
             self.cross_corr = selected.cross_corr
+            self.series = selected.series
             return self
         return selected
 
@@ -162,6 +203,69 @@ def _adjust_template(sfreq, pattern):
     if len(template) < 3:
         raise ValueError("Cannot use pattern with only two data points")
     return template
+
+def trial_series(
+        data: np.ndarray,
+        durations: np.ndarray,
+        offset_start: int,
+        history: int,
+        width: int,
+    ) -> np.ndarray:
+    """Cut the component series of each trial, with its pre-trial history.
+
+    The cross-correlation in ``cross_correlation`` centers the template on each trial sample
+    (scipy's "same" mode), so the window of an event at trial position ``t`` starts
+    ``width // 2`` samples before ``t``. For trial ``n`` this function keeps the ``history``
+    samples before the window of the first position, and every sample that a window can
+    cover, ``history + durations[n] + width - 1`` samples in total.
+
+    Parameters
+    ----------
+    data : np.ndarray
+        3D array (n_samples, n_components, n_trials), nan outside the kept part of each epoch.
+    durations : np.ndarray
+        Number of possible event positions of each trial (as from ``cross_correlation``).
+    offset_start : int
+        Number of kept samples before time 0 (history plus padding).
+    history : int
+        Number of history samples to keep.
+    width : int
+        Number of samples of the template.
+
+    Returns
+    -------
+    np.ndarray
+        2D array (sum of the trial lengths, n_components), the trials stacked in order.
+
+    Raises
+    ------
+    ValueError
+        If an epoch does not hold enough samples before or after the trial.
+    """
+    half = width // 2
+    first = offset_start - half - history  # index of the first history sample
+    if first < 0:
+        raise ValueError(
+            f"Not enough samples before the trials for a history of {history} samples. Use "
+            f"offsets[0] of at least {half} samples (half the template) in "
+            "BaseData.crop_reject_epochs, the history is kept in front of it."
+        )
+    series = []
+    for trial in range(data.shape[2]):
+        mask = ~np.isnan(data[:, 0, trial])
+        dur = int(durations[trial])
+        if not mask.any() or dur == 0:
+            continue
+        kept = data[mask, :, trial]
+        stop = first + history + dur + width - 1
+        if stop > len(kept):
+            raise ValueError(
+                f"Not enough samples after a trial: the template needs {width - 1 - half} "
+                "samples after the response. Increase offsets[1] in "
+                "BaseData.crop_reject_epochs."
+            )
+        series.append(kept[first:stop])
+    return np.vstack(series)
 
 def cross_correlation(
         data: np.ndarray,
@@ -266,11 +370,19 @@ def select_indices(
     selected_cross_corr = np.vstack(
         [pattern_data.cross_corr[pattern_data.starts[i]:pattern_data.ends[i]+1, :] for i in indices]
     )
+    selected_series = None
+    if pattern_data.series is not None:
+        s_starts, s_ends = pattern_data.series_bounds()
+        selected_series = np.vstack(
+            [pattern_data.series[s_starts[i]:s_ends[i] + 1, :] for i in indices]
+        )
     selected_pattern_data = PatternData(new_dur_sel,
                                              starts = starts,
                                              ends = ends,
                                              sfreq = pattern_data.sfreq,
                                              pattern = pattern_data.pattern,
                                              template = pattern_data.template,
-                                             cross_corr = selected_cross_corr)
+                                             cross_corr = selected_cross_corr,
+                                             history = pattern_data.history,
+                                             series = selected_series)
     return selected_pattern_data
