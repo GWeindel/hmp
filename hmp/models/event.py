@@ -13,7 +13,14 @@ import numpy as np
 import xarray as xr
 
 from hmp.basedata import BaseData
-from hmp.distributions import check_location_mode, renormalize_pmf
+from hmp.distributions import (
+    Gamma,
+    check_location_mode,
+    check_scale_update,
+    renormalize_pmf,
+    scale_for_histogram,
+    scale_for_mean,
+)
 from hmp.estimators.base import BaseEstimator
 from hmp.estimators.em import EMEstimator, worker_estim_probs
 from hmp.models.base import BaseModel
@@ -89,6 +96,22 @@ class EventModel(BaseModel):
         the number of events and with shorter stages, so it favors models with fewer events.
         Only stages with a location above zero are affected (by default all stages except the
         first and the last). The cost is the same as for ``"truncate"``.
+    scale_update : str, optional
+        How the M step updates the stage scales. ``"mean"`` (default, unchanged from earlier
+        versions) converts the expected mean duration of each stage to a scale with
+        ``distribution.mean_to_scale``. That is the maximizer for a continuous distribution
+        without a location, but not for the discretized pmf that the model uses, so the
+        log-likelihood can drop during EM (issue #336). ``"exact"`` chooses the scale that
+        maximizes the expected log-likelihood of the pmf that is actually used (with its
+        discretization, location and ``location_mode``). For the gamma distribution this is
+        moment matching: the scale at which the mean of the pmf equals the expected mean
+        duration, found with a 1-D root finder. For the other families it is a 1-D numerical
+        maximization of the expected log-pmf over the full stage-duration histogram from the
+        E step, which costs one correlation per stage and trial in the E step. With
+        ``"exact"`` every EM step can only increase the log-likelihood, so a tight
+        ``tolerance`` is safe. The default starting topographies are then stored in float64
+        instead of float32, because float32 rounding alone can lower the log-likelihood near
+        convergence.
     """
 
     def __init__(  # noqa: PLR0913, PLR0917
@@ -108,6 +131,7 @@ class EventModel(BaseModel):
         max_duration: float = None,
         distribution: Any = None,
         location_mode: str = "truncate",
+        scale_update: str = "mean",
     ):
         assert np.issubdtype(type(n_events), np.integer), (
             f"An integer for the number of expected transition events"
@@ -152,6 +176,7 @@ class EventModel(BaseModel):
         self.time_map = np.zeros((1, self.n_events + 1)) if time_map is None else time_map
         self.channel_map = np.zeros((1, self.n_events)) if channel_map is None else channel_map
         self.location_mode = check_location_mode(location_mode)
+        self.scale_update = check_scale_update(scale_update)
 
     def _set_locations(self, location):
         """Set minimum distance between successive events."""
@@ -246,7 +271,10 @@ class EventModel(BaseModel):
 
         if channel_pars is None:
             # By defaults c_pars are initiated to 0
-            channel_pars = np.zeros((n_groups, self.n_events, self.n_dims), dtype=np.float32)
+            # float64 with the exact update: float32 rounding of the topographies alone
+            # can lower the log-likelihood by about 1e-7 (relative) near convergence
+            dtype = np.float64 if self.scale_update == "exact" else np.float32
+            channel_pars = np.zeros((n_groups, self.n_events, self.n_dims), dtype=dtype)
 
         if channel_pars.ndim < 4:
             if channel_pars.ndim == 2:
@@ -569,7 +597,11 @@ class EventModel(BaseModel):
         )
 
     def get_channel_time_parameters_expectation(
-        self, pattern_data: PatternData, eventprobs: np.ndarray, subset_epochs: list[int] = None
+        self,
+        pattern_data: PatternData,
+        eventprobs: np.ndarray,
+        subset_epochs: list[int] = None,
+        stage_hist: np.ndarray = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         """
         Compute the channel and time parameters using the expectation step.
@@ -583,6 +615,10 @@ class EventModel(BaseModel):
             probabilities.
         subset_epochs : list[int], optional
             A list of trial indices to consider for the computation. If None, all trials are used.
+        stage_hist : np.ndarray, optional
+            2D array (max_duration, n_stages) with the expected stage-duration histograms of the
+            trials in ``subset_epochs``, from the E step. Only used by ``scale_update="exact"``
+            for non-gamma distributions. Default is None.
 
         Returns
         -------
@@ -604,6 +640,11 @@ class EventModel(BaseModel):
         ep = eventprobs[subset_epochs]  # (n_sub, max_dur, n_events)
         # mean over trials of sum over samples: (n_events, n_dims)
         channel_pars = np.einsum("tse,tsc->ec", ep, data).astype(np.float64) / len(subset_epochs)
+        if self.scale_update == "exact":
+            time_pars = self.exact_scale_parameters(
+                pattern_data, eventprobs, subset_epochs, stage_hist
+            )
+            return channel_pars, time_pars
 
         # Time parameters from Expectation Eq 10 from 2024 paper
         # calc averagepos here as mean_d can be group dependent, whereas scale_parameters() assumes
@@ -676,6 +717,139 @@ class EventModel(BaseModel):
         params[:, 1] = self.distribution.mean_to_scale(params[:, 1])
         return params
 
+    def exact_scale_parameters(
+        self,
+        pattern_data: PatternData,
+        eventprobs: np.ndarray,
+        subset_epochs: np.ndarray,
+        stage_hist: np.ndarray = None,
+    ) -> np.ndarray:
+        """
+        Update the stage scales with the exact M step (``scale_update="exact"``, issue #336).
+
+        Each scale maximizes the expected complete-data log-likelihood of its stage under the
+        pmf that the model actually uses (discretized, with location and ``location_mode``).
+        For the gamma distribution this is moment matching: the scale is chosen so that the
+        mean of the pmf equals the expected mean duration from ``eventprobs``. With
+        ``location_mode="truncate"`` the truncated pmf is not renormalized, so its normalizing
+        constant is the one of the pmf without location, and that pmf is matched. For other
+        families the scale maximizes the expected log-pmf over the stage-duration histogram
+        ``stage_hist``. Without it, these families fall back to the ``"mean"`` rule.
+
+        Parameters
+        ----------
+        pattern_data : PatternData
+            Preprocessed data cross-correlated with the pattern of the model.
+        eventprobs : np.ndarray
+            A 3D array of shape (n_trials, max_duration, n_events) containing the event
+            probabilities.
+        subset_epochs : np.ndarray
+            Indices of the trials to use.
+        stage_hist : np.ndarray, optional
+            2D array (max_duration, n_stages), expected stage-duration histograms of these
+            trials. Default is None.
+
+        Returns
+        -------
+        np.ndarray
+            A 2D array (n_stages, 2) with the shape and the new scale of each stage.
+        """
+        durations = pattern_data.durations.values[subset_epochs]
+        max_dur = int(np.max(durations))
+        event_times_mean = np.concatenate(
+            [
+                np.arange(max_dur) @ eventprobs[subset_epochs].mean(axis=0),
+                [np.mean(durations) - 1],
+            ]
+        )
+        stage_means = np.diff(event_times_mean, prepend=0)
+        n_stages = len(stage_means)
+        shape = self.distribution.shape
+        bounds = (1e-3, 10.0 * max_dur)
+        locations = self._time_to_samples(self.locations, pattern_data.sfreq)[:n_stages]
+        params = np.zeros((n_stages, 2))
+        params[:, 0] = shape
+        for stage in range(n_stages):
+            mean_rule = float(self.distribution.mean_to_scale(stage_means[stage]))
+            if isinstance(self.distribution, Gamma):
+                if self.location_mode == "renormalize" and locations[stage] > 0:
+                    def pmf_of_scale(scale, stage=stage):
+                        return self._single_stage_pmf(
+                            stage, scale, n_stages, max_dur, pattern_data.sfreq
+                        )
+                else:
+                    def pmf_of_scale(scale):
+                        return self.distribution_pdf(shape, scale, max_dur)
+                params[stage, 1] = scale_for_mean(pmf_of_scale, stage_means[stage], bounds)
+            elif stage_hist is not None:
+                def pmf_of_scale(scale, stage=stage):
+                    return self._single_stage_pmf(
+                        stage, scale, n_stages, max_dur, pattern_data.sfreq
+                    )
+                params[stage, 1] = scale_for_histogram(
+                    pmf_of_scale, stage_hist[:, stage], bounds, start=mean_rule
+                )
+            else:
+                params[stage, 1] = mean_rule
+        return params
+
+    def _single_stage_pmf(self, stage, scale, n_stages, max_duration, sfreq):
+        """Pmf of one stage exactly as ``location_pdf`` builds it, for a given scale."""
+        time_pars = np.tile([self.distribution.shape, scale], (n_stages, 1))
+        return self.location_pdf(time_pars, max_duration, n_stages, sfreq, np.float64)[:, stage]
+
+    def _needs_stage_histograms(self):
+        """Whether the E step has to return stage-duration histograms."""
+        return self.scale_update == "exact" and not isinstance(self.distribution, Gamma)
+
+    @staticmethod
+    def stage_duration_histograms(
+        forward: np.ndarray, eventprobs: np.ndarray, pmf: np.ndarray, durations: np.ndarray
+    ) -> np.ndarray:
+        """
+        Compute the expected stage-duration histograms from one forward-backward pass.
+
+        For a stage between events j-1 and j, the joint posterior of the two event times is
+        ``forward[t', j-1] * pmf[t - t', j] * w[t, j]`` with ``w = eventprobs / pred`` and
+        ``pred`` the forward value of event j before its evidence. Summing it over all pairs at
+        distance d gives ``c_j(d) = pmf[d, j] * sum_t' forward[t', j-1] * w[t' + d, j]``, one
+        correlation per stage and trial. The first and last stage only need the marginals of
+        the first and last event.
+
+        Parameters
+        ----------
+        forward : np.ndarray
+            3D array (max_duration, n_trials, n_events), forward values including the evidence.
+        eventprobs : np.ndarray
+            3D array (max_duration, n_trials, n_events), posterior probability of each event
+            start, normalized per trial and event.
+        pmf : np.ndarray
+            2D array (max_duration, n_stages), stage-duration pmfs used in the pass.
+        durations : np.ndarray
+            Number of possible event start samples of each trial.
+
+        Returns
+        -------
+        np.ndarray
+            2D array (max_duration, n_stages): expected number of trials in which each stage
+            lasted d samples, summed over the trials.
+        """
+        max_duration, n_trials, n_events = forward.shape
+        hist = np.zeros((max_duration, n_events + 1))
+        for trial in range(n_trials):
+            dur = durations[trial]
+            probs = eventprobs[:dur, trial, :].astype(np.float64)
+            fwd = forward[:dur, trial, :].astype(np.float64)
+            hist[:dur, 0] += probs[:, 0]
+            hist[:dur, -1] += probs[::-1, -1]
+            for event in range(1, n_events):
+                pred = np.convolve(fwd[:, event - 1], pmf[:dur, event])[:dur]
+                with np.errstate(divide="ignore", invalid="ignore"):
+                    w = np.where(pred > 0, probs[:, event] / pred, 0)
+                corr = np.convolve(w, fwd[::-1, event - 1])[dur - 1 :]
+                hist[:dur, event] += pmf[:dur, event] * corr
+        return hist
+
     def estim_probs(
         self,
         pattern_data: PatternData,
@@ -713,6 +887,10 @@ class EventModel(BaseModel):
         trial_loglikelihood : np.ndarray
             A 1D array of length n_trials with the log probability of each trial, before
             summing. Needed for pointwise model comparison such as LOO/WAIC.
+        stats : dict
+            Extra E-step statistics, summed over the trials. Contains ``"stage_hist"``
+            (max_samples, n_stages), the expected stage-duration histograms, when the M step
+            needs them (``scale_update="exact"`` with a non-gamma distribution). Empty otherwise.
         """
         n_events = channel_pars.shape[0]
         n_stages = n_events + 1
@@ -792,8 +970,13 @@ class EventModel(BaseModel):
         likelihood = np.sum(trial_likelihood)
         eventprobs = eventprobs / eventprobs.sum(axis=0)
         eventprobs[np.isnan(eventprobs)] = 0
+        stats = {}
+        if self._needs_stage_histograms():
+            stats["stage_hist"] = self.stage_duration_histograms(
+                forward, eventprobs, pmf, durations
+            )
         eventprobs = eventprobs.transpose((1, 0, 2))
-        return [likelihood, eventprobs, trial_likelihood]
+        return [likelihood, eventprobs, trial_likelihood, stats]
 
     def chunked_estim_probs(
         self,
@@ -806,7 +989,7 @@ class EventModel(BaseModel):
     ):
         """Chunk estim_probs across trial-chunks and reassemble.
 
-        Returns [likelihood, eventprobs, trial_likelihood]
+        Returns [likelihood, eventprobs, trial_likelihood, stats]
 
         Parameters
         ----------
@@ -866,14 +1049,16 @@ class EventModel(BaseModel):
         trial_likelihood = np.empty(n_trials, dtype=results[0][2].dtype)
 
         row = 0
-        for _, chunk_ep, chunk_tll in results:
+        for _, chunk_ep, chunk_tll, _ in results:
             c_trials = chunk_ep.shape[0]
             c_dur = chunk_ep.shape[1]
             eventprobs[row : row + c_trials, :c_dur, :] = chunk_ep
             trial_likelihood[row : row + c_trials] = chunk_tll
             row += c_trials
 
-        return [likelihood, eventprobs, trial_likelihood]
+        # extra E-step statistics are sums over trials, so chunk values add up
+        stats = {key: sum(r[3][key] for r in results) for key in results[0][3]}
+        return [likelihood, eventprobs, trial_likelihood, stats]
 
     def _estim_probs_groups(
         self,
@@ -971,6 +1156,11 @@ class EventModel(BaseModel):
         all_xreventprobs.attrs["group_lkh"] = np.array(likelihood)
         all_xreventprobs.attrs["trial_lkh"] = trial_likelihood
         all_xreventprobs.attrs["group_labels"] = self.group_labels
+        if self._needs_stage_histograms():
+            all_xreventprobs.attrs["stage_hist"] = {
+                cur_group: likes_events_group[cur_group][3]["stage_hist"]
+                for cur_group in data_groups
+            }
 
         return [likelihood.sum(), all_xreventprobs]
 
