@@ -586,3 +586,82 @@ def _is_unprojected(data):
         not hasattr(data, "projector")
         or isinstance(data.projector, Identity)
     )
+
+
+SELECTION_TESTS = ("wilcoxon", "sign", "t-test")
+
+
+def select_n_events(loocv_likelihoods: xr.DataArray, test: str = "wilcoxon",
+                    alpha: float = 0.05) -> tuple[int, list]:
+    """
+    Choose the number of events from leave-one-out log-likelihoods with a forward rule.
+
+    Start at the smallest number of events. For each left-out subject (or recording) take the
+    held-out gain of one more event, ``F_test(I + 1) - F_test(I)``, and move to ``I + 1`` if a
+    one-sided test of these gains is significant at ``alpha``. Stop at the first step that is
+    not. ``test="wilcoxon"`` is the one-sided Wilcoxon signed-rank test on the gains, which
+    worked best in our simulations with the noise model.
+    ``"sign"`` is the one-sided sign test (binomial test on the number of positive gains) and
+    ``"t-test"`` the one-sided one-sample t-test. The folds share most of their training data,
+    so the gains are not independent and the p-values are a heuristic, not exact error rates.
+    With a noise model the held-out values should be full log-likelihoods (see ``LOOCV``).
+
+    Parameters
+    ----------
+    loocv_likelihoods : xr.DataArray
+        Held-out log-likelihoods with dimensions ("n_event", subject or recording), as returned
+        by ``LOOCV.fit`` for an ``EliminativeMethod`` or concatenated over ``n_event``.
+    test : str, optional
+        One of ``SELECTION_TESTS``. Default is ``"wilcoxon"``.
+    alpha : float, optional
+        Significance level of each step. Default is 0.05.
+
+    Returns
+    -------
+    n_events : int
+        The selected number of events.
+    steps : list of dict
+        One entry per tested step, with ``from``, ``to``, ``n_positive`` (number of positive
+        gains), ``median_gain``, ``test``, ``p_value`` and ``accepted``.
+
+    Raises
+    ------
+    ValueError
+        If ``test`` is not known or the data have no "n_event" dimension.
+    """
+    if test not in SELECTION_TESTS:
+        raise ValueError(f"test must be one of {SELECTION_TESTS}, got {test!r}.")
+    if "n_event" not in loocv_likelihoods.dims:
+        raise ValueError("loocv_likelihoods needs an 'n_event' dimension.")
+    data = loocv_likelihoods.dropna("n_event", how="all").sortby("n_event")
+    candidates = [int(x) for x in data.n_event.values]
+    current, steps = candidates[0], []
+    for nxt in candidates[1:]:
+        gains = np.asarray(data.sel(n_event=nxt).values - data.sel(n_event=current).values,
+                           float)
+        p_value = _one_sided_p(gains, test)
+        accepted = bool(p_value < alpha)
+        steps.append({"from": current, "to": nxt, "n_positive": int(np.sum(gains > 0)),
+                      "median_gain": float(np.median(gains)), "test": test,
+                      "p_value": float(p_value), "accepted": accepted})
+        if not accepted:
+            break
+        current = nxt
+    return current, steps
+
+
+def _one_sided_p(gains, test):
+    """One-sided p-value that the gains are positive (nan gains count as losses)."""
+    from scipy import stats  # noqa: PLC0415
+
+    gains = np.where(np.isfinite(gains), gains, -np.inf)
+    if test == "sign":
+        return float(stats.binomtest(int(np.sum(gains > 0)), len(gains), 0.5,
+                                     alternative="greater").pvalue)
+    if not np.all(np.isfinite(gains)) or np.all(gains == 0):
+        return 1.0
+    if test == "wilcoxon":
+        return float(stats.wilcoxon(gains, alternative="greater").pvalue)
+    if np.std(gains) == 0:
+        return 0.0 if gains[0] > 0 else 1.0
+    return float(stats.ttest_1samp(gains, 0.0, alternative="greater").pvalue)
