@@ -31,25 +31,6 @@ class PatternData:
         Values for the pattern used for the cross-correlation.
     cross_corr : np.ndarray
         Cross-correlation values between the data and a given pattern.
-    history : int
-        Number of pre-trial samples kept in ``series`` before the first possible event of each
-        trial. Default is 0.
-    series : np.ndarray or None
-        The component time series of every trial, stacked over trials, or None (default).
-        Only kept when a pre-trial history is requested, for a noise model. Trial ``n`` has
-        ``history + durations[n] + len(template) - 1`` samples: ``history`` samples of filter
-        history, then every sample that an event window can cover. An event at position ``t``
-        of the trial covers ``series[history + t : history + t + len(template)]``, so that
-        ``cross_corr[t]`` equals that window times ``template``. See ``series_bounds``.
-    observed : np.ndarray or None
-        Only for whitened data (``hmp.noise.VARNoise.whiten``), else None. For every row of
-        ``cross_corr``, the number of samples of the whitened event that fall inside the trial.
-    self_terms : np.ndarray or None
-        Only for whitened data, else None. 3D array (len_event + 1, n_comp, n_comp) with the
-        cumulative sums of ``D_l' D_l``, so that the self term of an event at a row with
-        ``observed == a`` is ``self_terms[a]``.
-    noise : object or None
-        Only for whitened data, else None. The noise model that whitened the data.
     """
 
     durations: xr.DataArray
@@ -60,10 +41,24 @@ class PatternData:
     template: np.ndarray
     cross_corr: np.ndarray
     history: int = 0
+    """Number of pre-trial samples kept in ``series`` before the first possible event of each
+    trial. Default is 0."""
     series: np.ndarray | None = None
+    """The component time series of every trial, stacked over trials, or None (default). Only
+    kept when a pre-trial history is requested, for a noise model. Trial ``n`` has
+    ``history + durations[n] + len(template) - 1`` samples: ``history`` samples of filter
+    history, then every sample that an event window can cover. An event at position ``t`` of the
+    trial covers ``series[history + t : history + t + len(template)]``, so that ``cross_corr[t]``
+    equals that window times ``template``. See ``series_bounds``."""
     observed: np.ndarray | None = None
+    """Only for whitened data (``hmp.noise.VARNoise.whiten``), else None. For every row of
+    ``cross_corr``, the number of samples of the whitened event that fall inside the trial."""
     self_terms: np.ndarray | None = None
+    """Only for whitened data, else None. 3D array (len_event + 1, n_comp, n_comp) with the
+    cumulative sums of ``D_l' D_l``, so that the self term of an event at a row with
+    ``observed == a`` is ``self_terms[a]``."""
     noise: object | None = None
+    """Only for whitened data, else None. The noise model that whitened the data."""
 
     @classmethod
     def from_basedata(cls,

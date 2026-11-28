@@ -76,6 +76,14 @@ Overlap model module
    :show-inheritance:
    :undoc-members:
 
+Leave-one-out cross-validation module
+--------------------------------------
+
+.. automodule:: hmp.crossvalidation.loo
+   :members:
+   :show-inheritance:
+   :undoc-members:
+
 Visualization module
 ---------------
 
