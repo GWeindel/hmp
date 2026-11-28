@@ -188,6 +188,8 @@ class EventModel(BaseModel):
         self.channel_map = np.zeros((1, self.n_events)) if channel_map is None else channel_map
         self.location_mode = check_location_mode(location_mode)
         self.scale_update = check_scale_update(scale_update)
+        # counts of the topography update of the overlap model: "joint", "sweep", "kept"
+        self.overlap_diagnostics = {}
 
     def _set_locations(self, location):
         """Set minimum distance between successive events."""
@@ -346,6 +348,7 @@ class EventModel(BaseModel):
         pattern_data = self._instantiate_data_pattern(data)
         self.n_dims = pattern_data.cross_corr.shape[1]
         self._check_whitened_overlap(pattern_data, verbose)
+        self.overlap_diagnostics = {}
         n_groups, groups, self.group_labels = self.group_constructor(
             pattern_data.durations, verbose
         )
@@ -614,6 +617,8 @@ class EventModel(BaseModel):
         eventprobs: np.ndarray,
         subset_epochs: list[int] = None,
         stage_hist: np.ndarray = None,
+        pair_counts: np.ndarray = None,
+        current_channel_pars: np.ndarray = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         """
         Compute the channel and time parameters using the expectation step.
@@ -631,6 +636,14 @@ class EventModel(BaseModel):
             2D array (max_duration, n_stages) with the expected stage-duration histograms of the
             trials in ``subset_epochs``, from the E step. Only used by ``scale_update="exact"``
             for non-gamma distributions. Default is None.
+        pair_counts : np.ndarray, optional
+            Expected pair counts from the E step of the overlap model (whitened data), see
+            ``hmp.overlap.forward_backward_reference``. With them the topographies are updated
+            jointly with all overlap terms. Default is None.
+        current_channel_pars : np.ndarray, optional
+            2D array (n_events, n_dims), the topographies of the E step. Used by the overlap
+            model to keep them if the update would lower the expected log-likelihood.
+            Default is None.
 
         Returns
         -------
@@ -652,7 +665,11 @@ class EventModel(BaseModel):
         ep = eventprobs[subset_epochs]  # (n_sub, max_dur, n_events)
         # mean over trials of sum over samples: (n_events, n_dims)
         channel_pars = np.einsum("tse,tsc->ec", ep, data).astype(np.float64) / len(subset_epochs)
-        if pattern_data.self_terms is not None:
+        if pattern_data.self_terms is not None and pair_counts is not None and ep.shape[2] > 1:
+            channel_pars, status = joint_topographies(pattern_data, ep, subset_epochs,
+                                                      pair_counts, current_channel_pars)
+            self.overlap_diagnostics[status] = self.overlap_diagnostics.get(status, 0) + 1
+        elif pattern_data.self_terms is not None:
             channel_pars = whitened_topographies(pattern_data, ep, subset_epochs)
         if self.scale_update == "exact":
             time_pars = self.exact_scale_parameters(
@@ -1483,6 +1500,12 @@ def whitened_topographies(
     np.ndarray
         2D array (n_events, n_comp).
     """
+    num, den = _whitened_sums(pattern_data, eventprobs, subset_epochs)
+    return np.stack([np.linalg.solve(den[i], num[i]) for i in range(len(num))])
+
+
+def _whitened_sums(pattern_data, eventprobs, subset_epochs):
+    """Return the expected evidence (sum gamma h) and self terms (sum gamma E) per event."""
     n_events = eventprobs.shape[2]
     n_comp = pattern_data.cross_corr.shape[1]
     len_event = pattern_data.self_terms.shape[0] - 1
@@ -1497,4 +1520,139 @@ def whitened_topographies(
             weights[event] += np.bincount(observed, weights=probs[:, event],
                                           minlength=len_event + 1)
     den = np.einsum("ia,acd->icd", weights, pattern_data.self_terms)
-    return np.stack([np.linalg.solve(den[i], num[i]) for i in range(n_events)])
+    return num, den
+
+
+def joint_topographies(
+    pattern_data: PatternData,
+    eventprobs: np.ndarray,
+    subset_epochs: np.ndarray,
+    pair_counts: np.ndarray,
+    current: np.ndarray | None = None,
+) -> tuple[np.ndarray, str]:
+    """
+    Update all topographies jointly, with the overlap terms of every pair order.
+
+    The topography part of the expected complete-data log-likelihood is
+    ``sum_i [omega_i' num_i - 0.5 omega_i' den_i omega_i] - sum_pairs omega_k' Gbar omega_l``,
+    with ``num_i = sum gamma_i h``, ``den_i = sum gamma_i E`` and ``Gbar`` the overlap matrices
+    weighted by the expected pair counts. This is a joint quadratic in all topographies. Its
+    matrix is block banded (one band per pair order). See ``solve_topographies``.
+
+    Parameters
+    ----------
+    pattern_data : PatternData
+        Whitened data (see ``hmp.noise.VARNoise.whiten``).
+    eventprobs : np.ndarray
+        3D array (n_trials, max_duration, n_events) for the trials in ``subset_epochs``.
+    subset_epochs : np.ndarray
+        Indices of the trials.
+    pair_counts : np.ndarray
+        Expected pair counts of these trials, ``pair_counts[order, k, d, a]``.
+    current : np.ndarray, optional
+        2D array (n_events, n_comp), the topographies of the E step. Default is None.
+
+    Returns
+    -------
+    channel_pars : np.ndarray
+        2D array (n_events, n_comp), the new topographies.
+    status : str
+        How they were found, see ``solve_topographies``.
+    """
+    num, den = _whitened_sums(pattern_data, eventprobs, subset_epochs)
+    cross = pattern_data.noise.cross_terms(pattern_data.template)
+    n_events = len(num)
+    gbar = {order: np.stack([np.einsum("da,adce->ce", pair_counts[order, k], cross)
+                             for k in range(n_events - order)])
+            for order in range(1, n_events)}
+    return solve_topographies(num, den, gbar, current)
+
+
+def topography_objective(omega, num, den, gbar):
+    """
+    Return the topography part of the expected complete-data log-likelihood.
+
+    Parameters
+    ----------
+    omega : np.ndarray
+        2D array (n_events, n_comp).
+    num, den : np.ndarray
+        Expected evidence (n_events, n_comp) and self terms (n_events, n_comp, n_comp).
+    gbar : dict
+        ``{order: array (n_events - order, n_comp, n_comp)}``, expected overlap matrices of the
+        pairs ``(k, k + order)``.
+
+    Returns
+    -------
+    float
+        ``sum_i [omega_i' num_i - 0.5 omega_i' den_i omega_i] - sum_pairs omega_k' Gbar omega_l``.
+    """
+    value = float(np.sum(omega * num) - 0.5 * np.einsum("ic,icd,id->", omega, den, omega))
+    for order, mats in gbar.items():
+        for k in range(len(mats)):
+            value -= float(omega[k] @ mats[k] @ omega[k + order])
+    return value
+
+
+def solve_topographies(num, den, gbar, current=None):
+    """
+    Maximize the topography part of the expected log-likelihood (overlap model).
+
+    If the joint matrix (diagonal blocks ``den_i``, off-diagonal blocks the expected overlap
+    matrices) is positive definite, the joint linear solve gives the exact maximizer. Otherwise
+    the objective is not jointly concave, and one Gauss-Seidel sweep of exact block maximizers
+    is used instead, starting from ``current``. In both cases the new topographies are kept
+    only if the objective does not drop below its value at ``current``.
+
+    Parameters
+    ----------
+    num, den, gbar :
+        As in ``topography_objective``.
+    current : np.ndarray, optional
+        2D array (n_events, n_comp), the topographies of the E step. Default is None (no
+        acceptance check, and the sweep starts from zero).
+
+    Returns
+    -------
+    omega : np.ndarray
+        2D array (n_events, n_comp).
+    status : str
+        ``"joint"`` (joint solve), ``"sweep"`` (Gauss-Seidel sweep) or ``"kept"`` (the update
+        would have lowered the objective, ``current`` is returned).
+    """
+    n_events, n_comp = num.shape
+    hess = np.zeros((n_events * n_comp, n_events * n_comp))
+    for i in range(n_events):
+        hess[i * n_comp : (i + 1) * n_comp, i * n_comp : (i + 1) * n_comp] = den[i]
+    for order, mats in gbar.items():
+        for k, mat in enumerate(mats):
+            rows = slice(k * n_comp, (k + 1) * n_comp)
+            cols = slice((k + order) * n_comp, (k + order + 1) * n_comp)
+            hess[rows, cols] = mat
+            hess[cols, rows] = mat.T
+    start = np.zeros((n_events, n_comp)) if current is None else np.asarray(current, float)
+    try:
+        np.linalg.cholesky(hess)
+        omega = np.linalg.solve(hess, num.ravel()).reshape(n_events, n_comp)
+        status = "joint"
+    except np.linalg.LinAlgError:
+        omega = start.copy()
+        for i in range(n_events):
+            rhs = num[i].copy()
+            for order, mats in gbar.items():
+                if i >= order:
+                    rhs -= mats[i - order].T @ omega[i - order]
+                if i + order <= n_events - 1:
+                    rhs -= mats[i] @ omega[i + order]
+            try:
+                omega[i] = np.linalg.solve(den[i], rhs)
+            except np.linalg.LinAlgError:
+                # No information on this event (for example no posterior mass): keep it.
+                omega[i] = start[i]
+        status = "sweep"
+    if current is not None:
+        q_new = topography_objective(omega, num, den, gbar)
+        q_old = topography_objective(start, num, den, gbar)
+        if not np.isfinite(q_new) or q_new < q_old - 1e-9 * max(1.0, abs(q_old)):
+            return start.copy(), "kept"
+    return omega, status

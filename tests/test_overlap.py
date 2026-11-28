@@ -13,6 +13,12 @@ import xarray as xr
 
 from hmp import overlap
 from hmp.models import EventModel
+from hmp.models.event import (
+    _whitened_sums,
+    joint_topographies,
+    solve_topographies,
+    topography_objective,
+)
 from hmp.noise import VARNoise
 from hmp.patterndata import PatternData, _adjust_template
 from hmp.patterns import HalfSine
@@ -100,7 +106,7 @@ def brute_force(wdata, noise, omega, pmfs):
     b = wdata.template / np.linalg.norm(wdata.template)
     starts, ends = wdata.series_bounds()
     n_max = int(wdata.durations.max())
-    lls, gamma = [], np.zeros((len(starts), n_max, n_events))
+    lls, gamma, post = [], np.zeros((len(starts), n_max, n_events)), []
     hist = np.zeros((n_events + 1, n_max))
     pairs = np.zeros((n_events, max(n_events - 1, 1), len_event, len_event + 1))
     for n, (start, end) in enumerate(zip(starts, ends)):
@@ -120,6 +126,7 @@ def brute_force(wdata, noise, omega, pmfs):
         ll = v.max() + np.log(np.exp(v - v.max()).sum())
         w = np.exp(v - ll)
         lls.append(ll)
+        post.append((cfg, w, e0, filtered))
         for j in range(n_events):
             np.add.at(gamma[n, :, j], cfg[:, j], w)
         stages = np.concatenate([cfg[:, :1], np.diff(cfg, axis=1), n_pos - 1 - cfg[:, -1:]], 1)
@@ -131,6 +138,7 @@ def brute_force(wdata, noise, omega, pmfs):
                 n_obs = np.minimum(len_event, n_samples - cfg[:, k])
                 use = dist < len_event
                 np.add.at(pairs[order, k], (dist[use], n_obs[use]), w[use])
+    brute_force.post = post
     return np.array(lls), gamma, hist, pairs
 
 
@@ -261,3 +269,102 @@ def test_state_count_report(monkeypatch, capsys):
     monkeypatch.setattr("hmp.models.event.STATE_LIMIT", 3)
     with pytest.raises(ValueError, match="smaller VAR order"):
         EventModel(n_events=2, location=60).fit(wdata, verbose=False)
+
+
+def test_topography_objective_equals_brute_force():
+    """The objective built from the pair counts is the brute-force expected log-likelihood."""
+    wdata, noise, omega = toy(15, 4, 41, (40, 46))
+    model = EventModel(n_events=4, location=60, location_mode="renormalize")
+    max_dur = int(wdata.durations.max())
+    time_pars = np.array([[2, wdata.durations.values.mean() / 10]] * 5)
+    pmf = model.location_pdf(time_pars, max_dur, 5, SFREQ, np.float64)
+    mask = np.ones(len(wdata.starts), dtype=bool)
+    _, eventprobs, _, stats = model.estim_probs(wdata, omega, time_pars, subset_epochs=mask)
+    brute_force(wdata, noise, omega, [pmf[:, j] for j in range(5)])
+    trials = np.arange(len(wdata.starts))
+    num, den = _whitened_sums(wdata, eventprobs, trials)
+    cross = noise.cross_terms(wdata.template)
+    gbar = {o: np.stack([np.einsum("da,adce->ce", stats["pair_counts"][o, k], cross)
+                         for k in range(4 - o)]) for o in range(1, 4)}
+    rng = np.random.default_rng(5)
+    for _ in range(3):
+        trial_omega = omega + rng.normal(0, 0.5, omega.shape)
+        expected = _expected_topography_part(wdata, noise, trial_omega, brute_force.post)
+        value = topography_objective(trial_omega, num, den, gbar)
+        assert np.isclose(value, expected, rtol=1e-10, atol=1e-8)
+
+
+def _expected_topography_part(wdata, noise, omega, post):
+    """Sum over configurations of w * (log p(Y | tau, omega) - log p0), from the innovations."""
+    n_events = omega.shape[0]
+    width = len(wdata.template)
+    b = wdata.template / np.linalg.norm(wdata.template)
+    starts, ends = wdata.series_bounds()
+    total = 0.0
+    for n, (cfg, w, e0, _) in enumerate(post):
+        y = wdata.series[starts[n] : ends[n] + 1]
+        n_pos = int(wdata.durations.values[n])
+        filt = np.zeros((n_events, n_pos) + e0.shape)
+        for j in range(n_events):
+            for t in range(n_pos):
+                z = np.zeros_like(y)
+                z[wdata.history + t : wdata.history + t + width] = np.outer(b, omega[j])
+                filt[j, t] = noise.innovations(z, wdata.history)
+        signal = sum(filt[j, cfg[:, j]] for j in range(n_events))
+        part = -0.5 * np.sum((e0[None] - signal) ** 2, (1, 2)) + 0.5 * np.sum(e0**2)
+        total += float(w @ part)
+    return total
+
+
+def test_solve_topographies():
+    """The joint solve is the maximum, the sweep is the fallback, a bad update is not kept."""
+    rng = np.random.default_rng(3)
+    n_events, n_comp = 3, 2
+    num = rng.normal(0, 1, (n_events, n_comp))
+    den = np.stack([np.eye(n_comp) * 3 + 0.2 * rng.normal(0, 1, (2, 2)) for _ in range(3)])
+    den = 0.5 * (den + den.transpose(0, 2, 1))
+    gbar = {1: 0.3 * rng.normal(0, 1, (2, n_comp, n_comp)), 2: 0.1 * rng.normal(0, 1, (1, 2, 2))}
+    omega, status = solve_topographies(num, den, gbar, current=np.zeros((3, 2)))
+    assert status == "joint"
+    best = topography_objective(omega, num, den, gbar)
+    for _ in range(50):
+        other = omega + rng.normal(0, 0.1, omega.shape)
+        assert topography_objective(other, num, den, gbar) < best
+    big = {1: 5 * np.stack([np.eye(2), np.eye(2)])}  # not jointly concave
+    start = rng.normal(0, 1, (3, 2))
+    swept, status = solve_topographies(num, den, big, current=start)
+    assert status == "sweep"
+    assert topography_objective(swept, num, den, big) >= topography_objective(start, num, den, big)
+    bad = num.copy()
+    bad[0, 0] = np.inf
+    kept, status = solve_topographies(bad, den, gbar, current=start)
+    assert status == "kept" and np.array_equal(kept, start)
+    empty = den.copy()
+    empty[1] = 0.0  # no information on the second event
+    swept, status = solve_topographies(num, empty, {}, current=np.zeros((3, 2)))
+    assert status == "sweep"
+    assert np.array_equal(swept[1], np.zeros(2))
+    assert np.allclose(swept[0], np.linalg.solve(den[0], num[0]))
+
+
+def test_exact_em_with_overlap_never_decreases():
+    """A full fit with the overlap model and a fixed noise model never lowers F."""
+    wdata, _, _ = toy(10, 3, 51, (70, 100), n_trials=15, amp=3.0)
+    model = EventModel(n_events=3, location=60, location_mode="renormalize",
+                       scale_update="exact", tolerance=1e-12, max_iteration=60)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        model.fit(wdata, verbose=False)
+    traces = model.traces.ravel()
+    assert len(traces) > 5
+    assert np.all(np.diff(traces) >= -1e-10 * np.abs(traces[:-1])), np.diff(traces).min()
+    assert model.overlap_diagnostics.get("joint", 0) > 0
+    assert set(model.overlap_diagnostics) <= {"joint", "sweep", "kept"}
+    # the update without pair counts is the per-event solve
+    mask = np.ones(len(wdata.starts), dtype=bool)
+    _, probs, _, stats = model.estim_probs(wdata, model.channel_pars[0], model.time_pars[0],
+                                           subset_epochs=mask)
+    trials = np.arange(len(wdata.starts))
+    joint, _ = joint_topographies(wdata, probs, trials, stats["pair_counts"])
+    single, _ = model.get_channel_time_parameters_expectation(wdata, probs, trials)
+    assert not np.allclose(joint, single)

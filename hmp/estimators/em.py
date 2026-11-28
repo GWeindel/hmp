@@ -223,7 +223,11 @@ class EMEstimator(BaseEstimator):
                                         channel_map_group],
                                         subset_epochs=epochs_group,
                                         stage_hist=eventprobs.attrs.get(
-                                            "stage_hist", {}).get(cur_group))
+                                            "stage_hist", {}).get(cur_group),
+                                        pair_counts=eventprobs.attrs.get(
+                                            "pair_counts", {}).get(cur_group),
+                                        current_channel_pars=channel_pars[
+                                            cur_group, channel_map_group, :])
                 new_channel_pars[cur_group, channel_map_group, :] = c_par
                 new_time_pars[cur_group, time_map_group, :] = t_par
 
