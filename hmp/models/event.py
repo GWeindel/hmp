@@ -433,20 +433,26 @@ class EventModel(BaseModel):
         Returns
         -------
         likelihoods : list
-            List of log-likelihoods for each submodel (number of events).
+            List of log-likelihoods for each submodel (number of events). Without a noise model
+            this is hmp's log-likelihood ratio against noise only. With a noise model it is the
+            full log-likelihood F (the ratio plus the noise-only part ``log p0``), because the
+            noise-only part then depends on the fitted noise model and has to be included when
+            models or leave-one-out folds with different noise models are compared.
         xr_eventprobs : xr.DataArray
             Concatenated event probability arrays for all submodels, indexed by number of events.
         """
         pattern_data = self._instantiate_data_pattern(data)
+        noise_only = 0.0
         if self.noise is not None:
             pattern_data = self.noise.whiten(pattern_data)
+            noise_only = float(self.noise.log_p0(pattern_data).sum())
 
         _, groups, _ = self.group_constructor(pattern_data.durations)
         likelihoods, xreventprobs = self._estim_probs_groups(
             pattern_data, self.channel_pars, self.time_pars, groups, cpus=cpus
         )
 
-        return [likelihoods.sum()], xreventprobs
+        return [likelihoods.sum() + noise_only], xreventprobs
 
     def event_probabilities(
         self,

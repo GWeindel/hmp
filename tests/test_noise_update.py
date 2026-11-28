@@ -153,7 +153,7 @@ def test_full_fit_never_lowers_f(seed):
     lkh, _ = model.transform(wdata)
     final = model.full_log_likelihood(model.noise.whiten(wdata), model.channel_pars,
                                       model.time_pars, np.zeros(len(wdata.starts), int))
-    assert np.isclose(lkh[0] + model.noise.log_p0(wdata).sum(), final)
+    assert np.isclose(lkh[0], final)  # with a noise model transform returns F
     assert np.isclose(final, log["F"][-1])
 
 

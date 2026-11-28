@@ -44,6 +44,12 @@ class LOOCV():
     The reason for using a function instead of a model is if a sequence of operations
     needs to be performed for each subject/recording (e.g., fitting multiple models in sequence).
 
+    With an ``EventModel`` that has a noise model (``noise``), every fold fits the whole model
+    on the training data, including the noise model, which therefore uses the training
+    subjects/recordings only. The held-out value of a fold is then the full log-likelihood
+    of the left-out data (see ``EventModel.transform``), and the attribute
+    ``full_likelihood`` of the result is True.
+
     Parameters
     ----------
     model : BaseModel | Callable
@@ -511,6 +517,10 @@ class LOOCV():
             likelihoods.attrs['model_class'] = self.model_class
             likelihoods.attrs['base_model'] = self.model
             likelihoods.attrs['dimension'] = self.dimension
+            # with a noise model the held-out values are full log-likelihoods (with log p0),
+            # each fold whitening the left-out data with its own noise model
+            likelihoods.attrs['full_likelihood'] = all(
+                getattr(modelfit, "noise", None) is not None for modelfit in modelfits)
             likelihoods.attrs['n_events'] = np.array([modelfit.n_events for modelfit in modelfits])
             if not np.all(likelihoods.n_events==likelihoods.n_events[0]):
                 likelihoods['n_event'] = 'variable'
