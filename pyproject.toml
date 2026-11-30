@@ -50,6 +50,8 @@ keywords = [
 
 [project.optional-dependencies]
 test = ["pytest","pytest-cov", "ruff"]
+# compiled forward-backward for the overlap model (hmp.overlap), optional
+fast = ["numba"]
 docs = [
     "sphinx<9.0.0", "sphinx-rtd-theme", "sphinxcontrib-napoleon","nbsphinx",
     "sphinx-autodoc-typehints", "sphinx_inline_tabs", "sphinx_copybutton",

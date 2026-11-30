@@ -8,6 +8,7 @@ import pandas as pd
 import xarray as xr
 
 from hmp.basedata import BaseData
+from hmp.distributions import check_location_mode, check_scale_update
 from hmp.models.base import BaseModel
 from hmp.models.event import EventModel
 from hmp.patterndata import PatternData
@@ -45,6 +46,13 @@ class EliminativeMethod(BaseModel):
     distribution : str
         Probability distribution for the by-trial onset of stages can be
         one of 'gamma','lognormal','wald', or 'weibull'
+    location_mode : str, optional
+        How the location enters the stage-duration pmf, ``"truncate"`` (default) or
+        ``"renormalize"``. Passed to every ``EventModel`` that is fitted. See
+        :class:`~hmp.models.event.EventModel` for the difference.
+    scale_update : str, optional
+        How the M step updates the stage scales, ``"mean"`` (default) or ``"exact"``. Passed to
+        every ``EventModel`` that is fitted. See :class:`~hmp.models.event.EventModel`.
     """
 
     def __init__(
@@ -56,9 +64,13 @@ class EliminativeMethod(BaseModel):
         base_fit: EventModel | None = None,
         tolerance: float = 1e-4,
         max_iteration: int = 1000,
-        distribution: Any = None
+        distribution: Any = None,
+        location_mode: str = "truncate",
+        scale_update: str = "mean",
     ):
         super().__init__(pattern, distribution)
+        self.location_mode = check_location_mode(location_mode)
+        self.scale_update = check_scale_update(scale_update)
         if location is None:
             location = self.pattern.width
         self.location = location
@@ -194,4 +206,6 @@ class EliminativeMethod(BaseModel):
             starting_points=starting_points,
             tolerance=self.tolerance,
             max_iteration=self.max_iteration,
-            distribution=self.distribution)
+            distribution=self.distribution,
+            location_mode=self.location_mode,
+            scale_update=self.scale_update)

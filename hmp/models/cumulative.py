@@ -8,6 +8,7 @@ import xarray as xr
 
 from hmp.basedata import BaseData
 from hmp.crossvalidation.pseudo_kfold import KFoldCV
+from hmp.distributions import check_location_mode, check_scale_update
 from hmp.models.base import BaseModel
 from hmp.models.event import EventModel
 from hmp.patterndata import PatternData
@@ -62,9 +63,16 @@ class CumulativeMethod(BaseModel):
     distribution : str
         Probability distribution for the by-trial onset of stages can be
         one of 'gamma','lognormal','wald', or 'weibull'
+    location_mode : str, optional
+        How the location enters the stage-duration pmf, ``"truncate"`` (default) or
+        ``"renormalize"``. Passed to every ``EventModel`` that is fitted. See
+        :class:`~hmp.models.event.EventModel` for the difference.
+    scale_update : str, optional
+        How the M step updates the stage scales, ``"mean"`` (default) or ``"exact"``. Passed to
+        every ``EventModel`` that is fitted. See :class:`~hmp.models.event.EventModel`.
     """
 
-    def __init__(
+    def __init__(  # noqa: PLR0913, PLR0917
         self,
         pattern: Pattern = None,
         location: float = None,
@@ -75,9 +83,13 @@ class CumulativeMethod(BaseModel):
         tolerance: float = 1e-4,
         base_fit: EventModel | None = None,
         max_events: int | None = None,
-        distribution: Any = None
+        distribution: Any = None,
+        location_mode: str = "truncate",
+        scale_update: str = "mean",
     ):
         super().__init__(pattern, distribution)
+        self.location_mode = check_location_mode(location_mode)
+        self.scale_update = check_scale_update(scale_update)
         if location is None:
             location = self.pattern.width
         self.location = location
@@ -125,7 +137,7 @@ class CumulativeMethod(BaseModel):
         None
         """
         pattern_data = self._instantiate_data_pattern(data)
-    
+
         if kfold > 1:
             cv = KFoldCV(kfold)
             cv.prepare(pattern_data)
@@ -214,7 +226,9 @@ class CumulativeMethod(BaseModel):
             self._fitted = True
             event_model = EventModel(n_events=n_events, pattern=self.pattern,
                                      location=self.location, tolerance=self.tolerance,
-                                     distribution=self.distribution)
+                                     distribution=self.distribution,
+                                     location_mode=self.location_mode,
+                                     scale_update=self.scale_update)
             event_model.fit(
                 pattern_data,
                 channel_pars=channel_pars[:n_events, :],
@@ -246,7 +260,9 @@ class CumulativeMethod(BaseModel):
                          cpus, cv):
 
         event_model = EventModel(n_events=n_events, pattern=self.pattern, location=self.location,
-                                 tolerance=self.tolerance, distribution=self.distribution)
+                                 tolerance=self.tolerance, distribution=self.distribution,
+                                 location_mode=self.location_mode,
+                                 scale_update=self.scale_update)
         if cv is not None:
             llk, train_models = cv.fit(event_model, None, channel_pars_props, time_pars_props, cpus)
             evprobs = cv.get_eventprobs().mean('fold')

@@ -5,6 +5,7 @@ hidden multivariate pattern models.
 """
 
 import multiprocessing as mp
+from copy import deepcopy
 from itertools import product
 from typing import Any
 from warnings import warn
@@ -13,10 +14,28 @@ import numpy as np
 import xarray as xr
 
 from hmp.basedata import BaseData
+from hmp.distributions import (
+    Gamma,
+    check_location_mode,
+    check_scale_update,
+    renormalize_pmf,
+    scale_for_histogram,
+    scale_for_mean,
+)
 from hmp.estimators.base import BaseEstimator
 from hmp.estimators.em import EMEstimator, worker_estim_probs
 from hmp.models.base import BaseModel
-from hmp.patterndata import PatternData
+from hmp.noise import VARNoise, expected_moments, least_squares_var, template_tables
+from hmp.overlap import (
+    STATE_LIMIT,
+    STATE_WARNING,
+    count_states,
+    forward_backward,
+    max_pair_order,
+    overlap_tables,
+    sample_event_times,
+)
+from hmp.patterndata import PatternData, select_indices
 from hmp.patterns import Pattern
 
 
@@ -75,7 +94,57 @@ class EventModel(BaseModel):
     distribution : str
         Probability distribution for the by-trial onset of stages can be
         one of 'gamma','lognormal','wald', or 'weibull'
+    location_mode : str, optional
+        How the location (the minimum duration of a stage) enters the stage-duration pmf.
+        ``"truncate"`` (default, unchanged from earlier versions) sets the probability of
+        durations shorter than the location to zero and keeps the other probabilities as they
+        are. The pmf of a stage with a location then sums to less than 1.
+        ``"renormalize"`` also sets these probabilities to zero and then rescales the pmf so that
+        it sums to 1. Use it when the log-likelihood is compared between models with different
+        numbers of events (for example in leave-one-out cross-validation). The truncated pmf
+        adds ``log(1 - c)`` to the log-likelihood for every stage with a location in every
+        trial, with ``c`` the probability mass below the location. This penalty grows with
+        the number of events and with shorter stages, so it favors models with fewer events.
+        Only stages with a location above zero are affected (by default all stages except the
+        first and the last). The cost is the same as for ``"truncate"``.
+    scale_update : str, optional
+        How the M step updates the stage scales. ``"mean"`` (default, unchanged from earlier
+        versions) converts the expected mean duration of each stage to a scale with
+        ``distribution.mean_to_scale``. That is the maximizer for a continuous distribution
+        without a location, but not for the discretized pmf that the model uses, so the
+        log-likelihood can drop during EM (issue #336). ``"exact"`` chooses the scale that
+        maximizes the expected log-likelihood of the pmf that is actually used (with its
+        discretization, location and ``location_mode``). For the gamma distribution this is
+        moment matching: the scale at which the mean of the pmf equals the expected mean
+        duration, found with a 1-D root finder. For the other families it is a 1-D numerical
+        maximization of the expected log-pmf over the full stage-duration histogram from the
+        E step, which costs one correlation per stage and trial in the E step. With
+        ``"exact"`` every EM step can only increase the log-likelihood, so a tight
+        ``tolerance`` is safe. The default starting topographies are then stored in float64
+        instead of float32, because float32 rounding alone can lower the log-likelihood near
+        convergence.
+    noise : hmp.noise.VARNoise, optional
+        Noise model (a VAR of fixed order across components, see ``hmp.noise``). If given, the
+        data are whitened with it, the evidence of each event and the overlap of whitened
+        events enter the likelihood exactly, and the noise model is updated from the trials
+        (``noise_rounds``). The data need a pre-trial history of at least the VAR order (see
+        ``history`` in ``BaseData.crop_reject_epochs``). If the noise model is not fitted yet,
+        its starting values come from least squares on the trial data. A fit then costs about
+        ``noise_rounds + 1`` times a fit with a fixed noise model, and each E step more than
+        in current hmp (see ``hmp.overlap`` for the number of states). Default is None
+        (white noise, as in earlier versions).
+    noise_rounds : int, optional
+        Number of noise updates after the first EM fit. Each round computes the expected
+        second moments of the residual from the event posteriors and pair counts, takes the
+        exact least-squares VAR (same order), and refits the event parameters with EM. Each
+        round is an exact maximization step, so the full log-likelihood cannot drop. A drop
+        larger than round-off is counted in ``noise_log["n_assert_fired"]`` (expected 0).
+        Use 0 to keep the noise model fixed (for example one fitted on the pre-trial history
+        with ``VARNoise.fit(source="history")``). Default is 3.
     """
+
+    # test hook: keep only overlap pairs up to this many events apart (None = all, the exact model)
+    _max_pair_order = None
 
     def __init__(  # noqa: PLR0913, PLR0917
         self,
@@ -93,6 +162,10 @@ class EventModel(BaseModel):
         starting_points: int = 1,
         max_duration: float = None,
         distribution: Any = None,
+        location_mode: str = "truncate",
+        scale_update: str = "mean",
+        noise: Any = None,
+        noise_rounds: int = 3,
     ):
         assert np.issubdtype(type(n_events), np.integer), (
             f"An integer for the number of expected transition events"
@@ -136,6 +209,13 @@ class EventModel(BaseModel):
         self.grouping_dict = grouping_dict
         self.time_map = np.zeros((1, self.n_events + 1)) if time_map is None else time_map
         self.channel_map = np.zeros((1, self.n_events)) if channel_map is None else channel_map
+        self.location_mode = check_location_mode(location_mode)
+        self.scale_update = check_scale_update(scale_update)
+        # counts of the topography update of the overlap model: "joint", "sweep", "kept"
+        self.overlap_diagnostics = {}
+        self.noise = deepcopy(noise)
+        self.noise_rounds = int(noise_rounds)
+        self.noise_log = {}
 
     def _set_locations(self, location):
         """Set minimum distance between successive events."""
@@ -230,7 +310,10 @@ class EventModel(BaseModel):
 
         if channel_pars is None:
             # By defaults c_pars are initiated to 0
-            channel_pars = np.zeros((n_groups, self.n_events, self.n_dims), dtype=np.float32)
+            # float64 with the exact update: float32 rounding of the topographies alone
+            # can lower the log-likelihood by about 1e-7 (relative) near convergence
+            dtype = np.float64 if self.scale_update == "exact" else np.float32
+            channel_pars = np.zeros((n_groups, self.n_events, self.n_dims), dtype=dtype)
 
         if channel_pars.ndim < 4:
             if channel_pars.ndim == 2:
@@ -289,7 +372,13 @@ class EventModel(BaseModel):
             the usual attributes, so callers may ignore this return value.
         """
         pattern_data = self._instantiate_data_pattern(data)
+        if self.noise is not None:
+            if not self.noise.is_fitted:
+                self.noise.fit(pattern_data)
+            pattern_data = self.noise.whiten(pattern_data)
         self.n_dims = pattern_data.cross_corr.shape[1]
+        self._check_whitened_overlap(pattern_data, verbose)
+        self.overlap_diagnostics = {}
         n_groups, groups, self.group_labels = self.group_constructor(
             pattern_data.durations, verbose
         )
@@ -315,6 +404,8 @@ class EventModel(BaseModel):
             )
 
         result = estimator.fit(self, pattern_data, channel_pars, time_pars, groups, cpus)
+        if self.noise is not None and self.noise_rounds > 0:
+            result = self._update_noise(pattern_data, result, groups, estimator, cpus)
 
         self._fitted = True
         self.estimation_result = result
@@ -343,18 +434,26 @@ class EventModel(BaseModel):
         Returns
         -------
         likelihoods : list
-            List of log-likelihoods for each submodel (number of events).
+            List of log-likelihoods for each submodel (number of events). Without a noise model
+            this is hmp's log-likelihood ratio against noise only. With a noise model it is the
+            full log-likelihood F (the ratio plus the noise-only part ``log p0``), because the
+            noise-only part then depends on the fitted noise model and has to be included when
+            models or leave-one-out folds with different noise models are compared.
         xr_eventprobs : xr.DataArray
             Concatenated event probability arrays for all submodels, indexed by number of events.
         """
         pattern_data = self._instantiate_data_pattern(data)
+        noise_only = 0.0
+        if self.noise is not None:
+            pattern_data = self.noise.whiten(pattern_data)
+            noise_only = float(self.noise.log_p0(pattern_data).sum())
 
         _, groups, _ = self.group_constructor(pattern_data.durations)
         likelihoods, xreventprobs = self._estim_probs_groups(
             pattern_data, self.channel_pars, self.time_pars, groups, cpus=cpus
         )
 
-        return [likelihoods.sum()], xreventprobs
+        return [likelihoods.sum() + noise_only], xreventprobs
 
     def event_probabilities(
         self,
@@ -553,7 +652,13 @@ class EventModel(BaseModel):
         )
 
     def get_channel_time_parameters_expectation(
-        self, pattern_data: PatternData, eventprobs: np.ndarray, subset_epochs: list[int] = None
+        self,
+        pattern_data: PatternData,
+        eventprobs: np.ndarray,
+        subset_epochs: list[int] = None,
+        stage_hist: np.ndarray = None,
+        pair_counts: np.ndarray = None,
+        current_channel_pars: np.ndarray = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         """
         Compute the channel and time parameters using the expectation step.
@@ -567,6 +672,18 @@ class EventModel(BaseModel):
             probabilities.
         subset_epochs : list[int], optional
             A list of trial indices to consider for the computation. If None, all trials are used.
+        stage_hist : np.ndarray, optional
+            2D array (max_duration, n_stages) with the expected stage-duration histograms of the
+            trials in ``subset_epochs``, from the E step. Only used by ``scale_update="exact"``
+            for non-gamma distributions. Default is None.
+        pair_counts : np.ndarray, optional
+            Expected pair counts from the E step of the overlap model (whitened data), see
+            ``hmp.overlap.forward_backward_reference``. With them the topographies are updated
+            jointly with all overlap terms. Default is None.
+        current_channel_pars : np.ndarray, optional
+            2D array (n_events, n_dims), the topographies of the E step. Used by the overlap
+            model to keep them if the update would lower the expected log-likelihood.
+            Default is None.
 
         Returns
         -------
@@ -588,6 +705,17 @@ class EventModel(BaseModel):
         ep = eventprobs[subset_epochs]  # (n_sub, max_dur, n_events)
         # mean over trials of sum over samples: (n_events, n_dims)
         channel_pars = np.einsum("tse,tsc->ec", ep, data).astype(np.float64) / len(subset_epochs)
+        if pattern_data.self_terms is not None and pair_counts is not None and ep.shape[2] > 1:
+            channel_pars, status = joint_topographies(pattern_data, ep, subset_epochs,
+                                                      pair_counts, current_channel_pars)
+            self.overlap_diagnostics[status] = self.overlap_diagnostics.get(status, 0) + 1
+        elif pattern_data.self_terms is not None:
+            channel_pars = whitened_topographies(pattern_data, ep, subset_epochs)
+        if self.scale_update == "exact":
+            time_pars = self.exact_scale_parameters(
+                pattern_data, eventprobs, subset_epochs, stage_hist
+            )
+            return channel_pars, time_pars
 
         # Time parameters from Expectation Eq 10 from 2024 paper
         # calc averagepos here as mean_d can be group dependent, whereas scale_parameters() assumes
@@ -660,6 +788,308 @@ class EventModel(BaseModel):
         params[:, 1] = self.distribution.mean_to_scale(params[:, 1])
         return params
 
+    def exact_scale_parameters(
+        self,
+        pattern_data: PatternData,
+        eventprobs: np.ndarray,
+        subset_epochs: np.ndarray,
+        stage_hist: np.ndarray = None,
+    ) -> np.ndarray:
+        """
+        Update the stage scales with the exact M step (``scale_update="exact"``, issue #336).
+
+        Each scale maximizes the expected complete-data log-likelihood of its stage under the
+        pmf that the model actually uses (discretized, with location and ``location_mode``).
+        For the gamma distribution this is moment matching: the scale is chosen so that the
+        mean of the pmf equals the expected mean duration from ``eventprobs``. With
+        ``location_mode="truncate"`` the truncated pmf is not renormalized, so its normalizing
+        constant is the one of the pmf without location, and that pmf is matched. For other
+        families the scale maximizes the expected log-pmf over the stage-duration histogram
+        ``stage_hist``. Without it, these families fall back to the ``"mean"`` rule.
+
+        Parameters
+        ----------
+        pattern_data : PatternData
+            Preprocessed data cross-correlated with the pattern of the model.
+        eventprobs : np.ndarray
+            A 3D array of shape (n_trials, max_duration, n_events) containing the event
+            probabilities.
+        subset_epochs : np.ndarray
+            Indices of the trials to use.
+        stage_hist : np.ndarray, optional
+            2D array (max_duration, n_stages), expected stage-duration histograms of these
+            trials. Default is None.
+
+        Returns
+        -------
+        np.ndarray
+            A 2D array (n_stages, 2) with the shape and the new scale of each stage.
+        """
+        durations = pattern_data.durations.values[subset_epochs]
+        max_dur = int(np.max(durations))
+        event_times_mean = np.concatenate(
+            [
+                np.arange(max_dur) @ eventprobs[subset_epochs].mean(axis=0),
+                [np.mean(durations) - 1],
+            ]
+        )
+        stage_means = np.diff(event_times_mean, prepend=0)
+        n_stages = len(stage_means)
+        shape = self.distribution.shape
+        bounds = (1e-3, 10.0 * max_dur)
+        locations = self._time_to_samples(self.locations, pattern_data.sfreq)[:n_stages]
+        params = np.zeros((n_stages, 2))
+        params[:, 0] = shape
+        for stage in range(n_stages):
+            mean_rule = float(self.distribution.mean_to_scale(stage_means[stage]))
+            if isinstance(self.distribution, Gamma):
+                if self.location_mode == "renormalize" and locations[stage] > 0:
+                    def pmf_of_scale(scale, stage=stage):
+                        return self._single_stage_pmf(
+                            stage, scale, n_stages, max_dur, pattern_data.sfreq
+                        )
+                else:
+                    def pmf_of_scale(scale):
+                        return self.distribution_pdf(shape, scale, max_dur)
+                params[stage, 1] = scale_for_mean(pmf_of_scale, stage_means[stage], bounds)
+            elif stage_hist is not None:
+                def pmf_of_scale(scale, stage=stage):
+                    return self._single_stage_pmf(
+                        stage, scale, n_stages, max_dur, pattern_data.sfreq
+                    )
+                params[stage, 1] = scale_for_histogram(
+                    pmf_of_scale, stage_hist[:, stage], bounds, start=mean_rule
+                )
+            else:
+                params[stage, 1] = mean_rule
+        return params
+
+    def _single_stage_pmf(self, stage, scale, n_stages, max_duration, sfreq):
+        """Pmf of one stage exactly as ``location_pdf`` builds it, for a given scale."""
+        time_pars = np.tile([self.distribution.shape, scale], (n_stages, 1))
+        return self.location_pdf(time_pars, max_duration, n_stages, sfreq, np.float64)[:, stage]
+
+    def full_log_likelihood(self, pattern_data, channel_pars, time_pars, groups=None, cpus=1):  # noqa: PLR0913, PLR0917
+        """
+        Return the full log-likelihood F of whitened data, including the noise-only part.
+
+        hmp's likelihood is a ratio against noise only. With a noise model the noise-only part
+        ``log p0`` depends on the noise parameters, so F = ratio + log p0 is the criterion
+        that the noise update increases and that is comparable between noise models.
+
+        Parameters
+        ----------
+        pattern_data : PatternData
+            Whitened data.
+        channel_pars, time_pars : np.ndarray
+            3D arrays (n_groups, ...) of parameters, as in ``event_probabilities``.
+        groups : np.ndarray, optional
+            Group of each trial. Default is None.
+        cpus : int, optional
+            Number of cores. Default is 1.
+
+        Returns
+        -------
+        float
+            The full log-likelihood, summed over trials.
+        """
+        ratio = self.log_likelihood(pattern_data, channel_pars, time_pars, groups, cpus=cpus)
+        return float(ratio + pattern_data.noise.log_p0(pattern_data).sum())
+
+    def _update_noise(self, pattern_data, result, groups, estimator, cpus):  # noqa: PLR0913, PLR0917
+        """Outer noise rounds: exact least-squares VAR from the trials, then an EM refit."""
+        order = self.noise.order
+        tables = template_tables(pattern_data.template, order)
+        channel_pars, time_pars = result.channel_pars, result.time_pars
+        full = self.full_log_likelihood(pattern_data, channel_pars, time_pars, groups, cpus)
+        log = {"F": [full], "F_after_noise": [], "n_assert_fired": 0,
+               "em_iterations": [int(result.n_iterations)]}
+        for _ in range(self.noise_rounds):
+            moments, n_samples = self._residual_moments(pattern_data, channel_pars, time_pars,
+                                                        groups, tables, cpus)
+            coefs, sigma = least_squares_var(moments, n_samples, pattern_data.cross_corr.shape[1])
+            noise = VARNoise(order=order, coefs=coefs, sigma=sigma,
+                             info={"source": "least squares on the trials"})
+            pattern_data = noise.whiten(pattern_data)
+            after = self.full_log_likelihood(pattern_data, channel_pars, time_pars, groups, cpus)
+            log["F_after_noise"].append(after)
+            # exact ECM block: a drop beyond round-off would be a bug, count it
+            log["n_assert_fired"] += int(after < full - 1e-9 * abs(full))
+            result = estimator.fit(self, pattern_data, channel_pars[None], time_pars[None],
+                                   groups, cpus)
+            channel_pars, time_pars = result.channel_pars, result.time_pars
+            full = self.full_log_likelihood(pattern_data, channel_pars, time_pars, groups, cpus)
+            log["F"].append(full)
+            log["em_iterations"].append(int(result.n_iterations))
+            self.noise = noise
+        self.noise_log = log
+        return result
+
+    def _residual_moments(self, pattern_data, channel_pars, time_pars, groups, tables, cpus):  # noqa: PLR0913, PLR0917
+        """Sum the expected residual moments over the groups (each with its own parameters)."""
+        probs = self.event_probabilities(pattern_data, channel_pars, time_pars, groups,
+                                         cpus=cpus)
+        pairs = probs.attrs.get("pair_counts", {})
+        moments, n_samples = 0.0, 0
+        for cur_group in np.unique(groups):
+            trials = np.where(groups == cur_group)[0]
+            events = self.channel_map[cur_group, :] >= 0
+            sub = select_indices(trials, pattern_data)
+            part, count = expected_moments(
+                sub, probs.values[np.ix_(trials, np.arange(probs.shape[1]), events)],
+                channel_pars[cur_group, events], pairs.get(cur_group), self.noise.order, tables)
+            moments, n_samples = moments + part, n_samples + count
+        return moments, n_samples
+
+    def sample_event_times(self, data: Any, n_draws: int = 100, seed: int | None = None):
+        """
+        Draw the event times of every trial from the fitted model (backward sampling).
+
+        The draws follow the joint distribution of all event times of a trial given its data,
+        its response time and the fitted parameters, including the overlap of whitened events
+        when a noise model is used. Use them for the uncertainty of any per-trial quantity, for
+        example the duration of a stage in a trial or its correlation with the response time.
+        Marginal event probabilities (``transform``) cannot give that, because consecutive
+        events are not independent. This is sampling of event times given the fitted
+        parameters, not a Bayesian posterior of the parameters: the uncertainty of the
+        parameters themselves is not included.
+
+        Parameters
+        ----------
+        data : PatternData or BaseData
+            The data, prepared as for ``transform``.
+        n_draws : int, optional
+            Number of draws per trial. Default is 100.
+        seed : int, optional
+            Seed of the random generator. Default is None.
+
+        Returns
+        -------
+        xr.DataArray
+            Drawn start sample of every event, dimensions ("trial", "draw", "event"), with the
+            trial coordinates of the data. ``hmp.overlap.stage_durations`` turns them into
+            stage durations.
+        """
+        self._check_fitted("sample event times")
+        pattern_data = self._instantiate_data_pattern(data)
+        if self.noise is not None:
+            pattern_data = self.noise.whiten(pattern_data)
+        _, groups, _ = self.group_constructor(pattern_data.durations)
+        rng = np.random.default_rng(seed)
+        out = np.zeros((len(pattern_data.starts), n_draws, self.n_events), int)
+        for cur_group in np.unique(groups):
+            trials = np.where(groups == cur_group)[0]
+            events = self.channel_map[cur_group, :] >= 0
+            channel_pars = np.asarray(self.channel_pars[cur_group, events], float)
+            time_pars = self.time_pars[cur_group, self.time_map[cur_group, :] >= 0]
+            starts, ends = pattern_data.starts[trials], pattern_data.ends[trials]
+            n_pos = ends - starts + 1
+            max_dur = int(n_pos.max())
+            log_ev = np.zeros((len(trials), max_dur, len(channel_pars)))
+            for row, (start, end) in enumerate(zip(starts, ends)):
+                rows = slice(start, end + 1)
+                if pattern_data.self_terms is None:
+                    cc = np.asarray(pattern_data.cross_corr[rows], float)
+                    log_ev[row, : end - start + 1] = (
+                        cc @ channel_pars.T - 0.5 * np.sum(channel_pars**2, axis=1))
+                else:
+                    log_ev[row, : end - start + 1] = whitened_log_evidence(
+                        pattern_data.cross_corr[rows], pattern_data.observed[rows],
+                        pattern_data.self_terms, channel_pars)
+            pmf = self.location_pdf(time_pars, max_dur, len(time_pars), pattern_data.sfreq,
+                                    np.float64)
+            if pattern_data.self_terms is None:
+                xs, len_event = {}, len(pattern_data.template)
+            else:
+                cross = pattern_data.noise.cross_terms(pattern_data.template)
+                xs = overlap_tables(cross, channel_pars, self._max_pair_order)
+                len_event = pattern_data.self_terms.shape[0] - 1
+            drawn = sample_event_times(log_ev, n_pos, [pmf[:, j] for j in range(len(time_pars))],
+                                       xs, len(pattern_data.template), len_event, n_draws, rng)
+            out[np.ix_(trials, np.arange(n_draws), np.where(events)[0])] = drawn
+        return xr.DataArray(out, dims=("trial", "draw", "event"),
+                            coords={"trial": pattern_data.durations.trial.values,
+                                    "draw": np.arange(n_draws),
+                                    "event": np.arange(self.n_events)})
+
+    def _check_whitened_overlap(self, pattern_data, verbose=False):
+        """Report the size of the overlap model, and warn or refuse if it is too large."""
+        if pattern_data.self_terms is None or self.n_events < 2:
+            return
+        len_event = pattern_data.self_terms.shape[0] - 1
+        width = len(pattern_data.template)
+        min_gap = max(int(np.min(self._time_to_samples(self.locations,
+                                                       pattern_data.sfreq)[1:-1])), 1)
+        n_states = count_states(min_gap, width, len_event - width)
+        order = max_pair_order(min_gap, len_event)
+        if verbose:
+            print(f"Overlap model: whitened events last {len_event} samples, events up to "
+                  f"{order} apart can overlap, {n_states} states per time point.")
+        advice = ("Use a smaller VAR order or a larger location (minimum distance between "
+                  "events) to reduce it.")
+        if n_states > STATE_LIMIT:
+            raise ValueError(f"The overlap model needs {n_states} states per time point (limit "
+                             f"{STATE_LIMIT}). " + advice)
+        if n_states > STATE_WARNING:
+            warn(f"The overlap model needs {n_states} states per time point, which is slow. "
+                 + advice, stacklevel=3)
+        if min_gap < width:
+            warn(f"The location ({min_gap} samples) is shorter than the pattern ({width} "
+                 "samples). The likelihood stays valid with the overlap terms, but patterns "
+                 "can overlap in the data and the state count grows.", stacklevel=3)
+
+    def _needs_stage_histograms(self):
+        """Whether the E step has to return stage-duration histograms."""
+        return self.scale_update == "exact" and not isinstance(self.distribution, Gamma)
+
+    @staticmethod
+    def stage_duration_histograms(
+        forward: np.ndarray, eventprobs: np.ndarray, pmf: np.ndarray, durations: np.ndarray
+    ) -> np.ndarray:
+        """
+        Compute the expected stage-duration histograms from one forward-backward pass.
+
+        For a stage between events j-1 and j, the joint posterior of the two event times is
+        ``forward[t', j-1] * pmf[t - t', j] * w[t, j]`` with ``w = eventprobs / pred`` and
+        ``pred`` the forward value of event j before its evidence. Summing it over all pairs at
+        distance d gives ``c_j(d) = pmf[d, j] * sum_t' forward[t', j-1] * w[t' + d, j]``, one
+        correlation per stage and trial. The first and last stage only need the marginals of
+        the first and last event.
+
+        Parameters
+        ----------
+        forward : np.ndarray
+            3D array (max_duration, n_trials, n_events), forward values including the evidence.
+        eventprobs : np.ndarray
+            3D array (max_duration, n_trials, n_events), posterior probability of each event
+            start, normalized per trial and event.
+        pmf : np.ndarray
+            2D array (max_duration, n_stages), stage-duration pmfs used in the pass.
+        durations : np.ndarray
+            Number of possible event start samples of each trial.
+
+        Returns
+        -------
+        np.ndarray
+            2D array (max_duration, n_stages): expected number of trials in which each stage
+            lasted d samples, summed over the trials.
+        """
+        max_duration, n_trials, n_events = forward.shape
+        hist = np.zeros((max_duration, n_events + 1))
+        for trial in range(n_trials):
+            dur = durations[trial]
+            probs = eventprobs[:dur, trial, :].astype(np.float64)
+            fwd = forward[:dur, trial, :].astype(np.float64)
+            hist[:dur, 0] += probs[:, 0]
+            hist[:dur, -1] += probs[::-1, -1]
+            for event in range(1, n_events):
+                pred = np.convolve(fwd[:, event - 1], pmf[:dur, event])[:dur]
+                with np.errstate(divide="ignore", invalid="ignore"):
+                    w = np.where(pred > 0, probs[:, event] / pred, 0)
+                corr = np.convolve(w, fwd[::-1, event - 1])[dur - 1 :]
+                hist[:dur, event] += pmf[:dur, event] * corr
+        return hist
+
     def estim_probs(
         self,
         pattern_data: PatternData,
@@ -697,6 +1127,10 @@ class EventModel(BaseModel):
         trial_loglikelihood : np.ndarray
             A 1D array of length n_trials with the log probability of each trial, before
             summing. Needed for pointwise model comparison such as LOO/WAIC.
+        stats : dict
+            Extra E-step statistics, summed over the trials. Contains ``"stage_hist"``
+            (max_samples, n_stages), the expected stage-duration histograms, when the M step
+            needs them (``scale_update="exact"`` with a non-gamma distribution). Empty otherwise.
         """
         n_events = channel_pars.shape[0]
         n_stages = n_events + 1
@@ -711,15 +1145,26 @@ class EventModel(BaseModel):
         dtype = pattern_data.cross_corr.dtype
         if max_duration is None:
             max_duration = np.max(durations)
-        gains = np.zeros((cross_corr.shape[0], n_events), dtype=dtype)
-        for i in range(cross_corr.shape[1]):
-            # computes the gains, i.e. congruence between the pattern shape
-            # and the data given the magnitudes of the sensors
-            gains = (
-                gains
-                + cross_corr[:, i][np.newaxis].T * channel_pars[:, i]
-                - channel_pars[:, i] ** 2 / 2
+        if pattern_data.self_terms is not None and n_events >= 2:
+            return self._estim_probs_overlap(
+                pattern_data, channel_pars, time_pars, starts, ends, int(max_duration)
             )
+        if pattern_data.self_terms is None:
+            gains = np.zeros((cross_corr.shape[0], n_events), dtype=dtype)
+            for i in range(cross_corr.shape[1]):
+                # computes the gains, i.e. congruence between the pattern shape
+                # and the data given the magnitudes of the sensors
+                gains = (
+                    gains
+                    + cross_corr[:, i][np.newaxis].T * channel_pars[:, i]
+                    - channel_pars[:, i] ** 2 / 2
+                )
+        else:
+            # whitened evidence (noise model): omega' h(t) - 0.5 omega' E(t) omega
+            observed = np.concatenate([pattern_data.observed[s : e + 1]
+                                       for s, e in zip(starts, ends)])
+            gains = whitened_log_evidence(cross_corr, observed, pattern_data.self_terms,
+                                          channel_pars)
         gains = np.exp(gains)
         probs = np.zeros([max_duration, n_trials, n_events], dtype=dtype)  # prob per trial
         probs_b = np.zeros(
@@ -776,8 +1221,44 @@ class EventModel(BaseModel):
         likelihood = np.sum(trial_likelihood)
         eventprobs = eventprobs / eventprobs.sum(axis=0)
         eventprobs[np.isnan(eventprobs)] = 0
+        stats = {}
+        if self._needs_stage_histograms():
+            stats["stage_hist"] = self.stage_duration_histograms(
+                forward, eventprobs, pmf, durations
+            )
         eventprobs = eventprobs.transpose((1, 0, 2))
-        return [likelihood, eventprobs, trial_likelihood]
+        return [likelihood, eventprobs, trial_likelihood, stats]
+
+    def _estim_probs_overlap(  # noqa: PLR0913, PLR0917
+        self, pattern_data, channel_pars, time_pars, starts, ends, max_duration
+    ):
+        """Estimate probabilities with a noise model, including every overlapping pair.
+
+        This is the E step of the overlap model (issue #262): the exact-state forward-backward
+        of ``hmp.overlap``, with the whitened evidence of each event and the overlap factor of
+        every pair of events closer than one whitened event. Returns the same list as
+        ``estim_probs``, with the stage-duration histograms (``"stage_hist"``) and the expected
+        pair counts (``"pair_counts"``, see ``hmp.overlap.forward_backward_reference``) in the
+        statistics.
+        """
+        if pattern_data.noise is None:
+            raise ValueError("Whitened data need the noise model that whitened them.")
+        n_events = channel_pars.shape[0]
+        durations = ends - starts + 1
+        channel_pars = np.asarray(channel_pars, dtype=np.float64)
+        log_ev = np.zeros((len(starts), max_duration, n_events))
+        for row, (start, end) in enumerate(zip(starts, ends)):
+            log_ev[row, : end - start + 1] = whitened_log_evidence(
+                pattern_data.cross_corr[start : end + 1], pattern_data.observed[start : end + 1],
+                pattern_data.self_terms, channel_pars)
+        pmf = self.location_pdf(time_pars, max_duration, n_events + 1, pattern_data.sfreq,
+                                np.float64)
+        cross = pattern_data.noise.cross_terms(pattern_data.template)
+        xs = overlap_tables(cross, channel_pars, self._max_pair_order)
+        res = forward_backward(log_ev, durations, [pmf[:, j] for j in range(n_events + 1)], xs,
+                               len(pattern_data.template), pattern_data.self_terms.shape[0] - 1)
+        stats = {"stage_hist": res["hist"].T, "pair_counts": res["pairs"]}
+        return [float(np.sum(res["ll"])), res["gamma"], res["ll"], stats]
 
     def chunked_estim_probs(
         self,
@@ -790,7 +1271,7 @@ class EventModel(BaseModel):
     ):
         """Chunk estim_probs across trial-chunks and reassemble.
 
-        Returns [likelihood, eventprobs, trial_likelihood]
+        Returns [likelihood, eventprobs, trial_likelihood, stats]
 
         Parameters
         ----------
@@ -850,14 +1331,16 @@ class EventModel(BaseModel):
         trial_likelihood = np.empty(n_trials, dtype=results[0][2].dtype)
 
         row = 0
-        for _, chunk_ep, chunk_tll in results:
+        for _, chunk_ep, chunk_tll, _ in results:
             c_trials = chunk_ep.shape[0]
             c_dur = chunk_ep.shape[1]
             eventprobs[row : row + c_trials, :c_dur, :] = chunk_ep
             trial_likelihood[row : row + c_trials] = chunk_tll
             row += c_trials
 
-        return [likelihood, eventprobs, trial_likelihood]
+        # extra E-step statistics are sums over trials, so chunk values add up
+        stats = {key: sum(r[3][key] for r in results) for key in results[0][3]}
+        return [likelihood, eventprobs, trial_likelihood, stats]
 
     def _estim_probs_groups(
         self,
@@ -955,6 +1438,11 @@ class EventModel(BaseModel):
         all_xreventprobs.attrs["group_lkh"] = np.array(likelihood)
         all_xreventprobs.attrs["trial_lkh"] = trial_likelihood
         all_xreventprobs.attrs["group_labels"] = self.group_labels
+        # extra E-step statistics, per group (stage histograms, pair counts)
+        for key in likes_events_group[data_groups[0]][3]:
+            all_xreventprobs.attrs[key] = {
+                cur_group: likes_events_group[cur_group][3][key] for cur_group in data_groups
+            }
 
         return [likelihood.sum(), all_xreventprobs]
 
@@ -995,6 +1483,9 @@ class EventModel(BaseModel):
                     ],
                 )
             )
+        if self.location_mode == "renormalize":
+            cut = locations_samples > 0  # stages without a location already sum to 1
+            pmf[:, cut] = renormalize_pmf(pmf[:, cut])
         return pmf
 
     def distribution_pdf(self, shape: float, scale: float, max_duration: int) -> np.ndarray:
@@ -1135,3 +1626,216 @@ class EventModel(BaseModel):
                 print(str(cnt) + ": ", self.time_map[cnt, :])
 
         return n_groups, groups, glabels
+
+
+def whitened_log_evidence(
+    evidence: np.ndarray, observed: np.ndarray, self_terms: np.ndarray, channel_pars: np.ndarray
+) -> np.ndarray:
+    """
+    Compute the log-evidence of every event at every sample for whitened data.
+
+    This is the per-event term of the log-likelihood with a noise model,
+    ``omega_i' h(t) - 0.5 omega_i' E(t) omega_i``, with ``E(t) = self_terms[observed[t]]``.
+    It replaces hmp's ``omega' x(t) - 0.5 omega' omega`` (white noise).
+
+    Parameters
+    ----------
+    evidence : np.ndarray
+        2D array (n_samples, n_comp), whitened evidence ``h``.
+    observed : np.ndarray
+        1D integer array (n_samples,), number of whitened-event samples inside the trial.
+    self_terms : np.ndarray
+        3D array (len_event + 1, n_comp, n_comp), cumulative sums of ``D_l' D_l``.
+    channel_pars : np.ndarray
+        2D array (n_events, n_comp), the topographies.
+
+    Returns
+    -------
+    np.ndarray
+        2D array (n_samples, n_events).
+    """
+    quad = np.einsum("ic,lcd,id->li", channel_pars, self_terms, channel_pars)
+    return evidence @ channel_pars.T - 0.5 * quad[observed]
+
+
+def whitened_topographies(
+    pattern_data: PatternData, eventprobs: np.ndarray, subset_epochs: np.ndarray
+) -> np.ndarray:
+    """
+    Update the topographies for whitened data (exact M step, no overlap terms).
+
+    Maximizes ``sum_t gamma_i(t) [omega_i' h(t) - 0.5 omega_i' E(t) omega_i]`` for each event,
+    which gives ``omega_i = (sum gamma_i E)^-1 sum gamma_i h``. With white noise ``E`` is the
+    identity and this is hmp's average of the evidence.
+
+    Parameters
+    ----------
+    pattern_data : PatternData
+        Whitened data (see ``hmp.noise.VARNoise.whiten``).
+    eventprobs : np.ndarray
+        3D array (n_trials, max_duration, n_events), event probabilities of the trials in
+        ``subset_epochs`` (in that order).
+    subset_epochs : np.ndarray
+        Indices of the trials.
+
+    Returns
+    -------
+    np.ndarray
+        2D array (n_events, n_comp).
+    """
+    num, den = _whitened_sums(pattern_data, eventprobs, subset_epochs)
+    return np.stack([np.linalg.solve(den[i], num[i]) for i in range(len(num))])
+
+
+def _whitened_sums(pattern_data, eventprobs, subset_epochs):
+    """Return the expected evidence (sum gamma h) and self terms (sum gamma E) per event."""
+    n_events = eventprobs.shape[2]
+    n_comp = pattern_data.cross_corr.shape[1]
+    len_event = pattern_data.self_terms.shape[0] - 1
+    num = np.zeros((n_events, n_comp))
+    weights = np.zeros((n_events, len_event + 1))
+    for row, trial in enumerate(subset_epochs):
+        start, end = pattern_data.starts[trial], pattern_data.ends[trial]
+        probs = eventprobs[row, : end - start + 1].astype(np.float64)
+        num += probs.T @ pattern_data.cross_corr[start : end + 1]
+        observed = pattern_data.observed[start : end + 1]
+        for event in range(n_events):
+            weights[event] += np.bincount(observed, weights=probs[:, event],
+                                          minlength=len_event + 1)
+    den = np.einsum("ia,acd->icd", weights, pattern_data.self_terms)
+    return num, den
+
+
+def joint_topographies(
+    pattern_data: PatternData,
+    eventprobs: np.ndarray,
+    subset_epochs: np.ndarray,
+    pair_counts: np.ndarray,
+    current: np.ndarray | None = None,
+) -> tuple[np.ndarray, str]:
+    """
+    Update all topographies jointly, with the overlap terms of every pair order.
+
+    The topography part of the expected complete-data log-likelihood is
+    ``sum_i [omega_i' num_i - 0.5 omega_i' den_i omega_i] - sum_pairs omega_k' Gbar omega_l``,
+    with ``num_i = sum gamma_i h``, ``den_i = sum gamma_i E`` and ``Gbar`` the overlap matrices
+    weighted by the expected pair counts. This is a joint quadratic in all topographies. Its
+    matrix is block banded (one band per pair order). See ``solve_topographies``.
+
+    Parameters
+    ----------
+    pattern_data : PatternData
+        Whitened data (see ``hmp.noise.VARNoise.whiten``).
+    eventprobs : np.ndarray
+        3D array (n_trials, max_duration, n_events) for the trials in ``subset_epochs``.
+    subset_epochs : np.ndarray
+        Indices of the trials.
+    pair_counts : np.ndarray
+        Expected pair counts of these trials, ``pair_counts[order, k, d, a]``.
+    current : np.ndarray, optional
+        2D array (n_events, n_comp), the topographies of the E step. Default is None.
+
+    Returns
+    -------
+    channel_pars : np.ndarray
+        2D array (n_events, n_comp), the new topographies.
+    status : str
+        How they were found, see ``solve_topographies``.
+    """
+    num, den = _whitened_sums(pattern_data, eventprobs, subset_epochs)
+    cross = pattern_data.noise.cross_terms(pattern_data.template)
+    n_events = len(num)
+    gbar = {order: np.stack([np.einsum("da,adce->ce", pair_counts[order, k], cross)
+                             for k in range(n_events - order)])
+            for order in range(1, n_events)}
+    return solve_topographies(num, den, gbar, current)
+
+
+def topography_objective(omega, num, den, gbar):
+    """
+    Return the topography part of the expected complete-data log-likelihood.
+
+    Parameters
+    ----------
+    omega : np.ndarray
+        2D array (n_events, n_comp).
+    num, den : np.ndarray
+        Expected evidence (n_events, n_comp) and self terms (n_events, n_comp, n_comp).
+    gbar : dict
+        ``{order: array (n_events - order, n_comp, n_comp)}``, expected overlap matrices of the
+        pairs ``(k, k + order)``.
+
+    Returns
+    -------
+    float
+        ``sum_i [omega_i' num_i - 0.5 omega_i' den_i omega_i] - sum_pairs omega_k' Gbar omega_l``.
+    """
+    value = float(np.sum(omega * num) - 0.5 * np.einsum("ic,icd,id->", omega, den, omega))
+    for order, mats in gbar.items():
+        for k in range(len(mats)):
+            value -= float(omega[k] @ mats[k] @ omega[k + order])
+    return value
+
+
+def solve_topographies(num, den, gbar, current=None):
+    """
+    Maximize the topography part of the expected log-likelihood (overlap model).
+
+    If the joint matrix (diagonal blocks ``den_i``, off-diagonal blocks the expected overlap
+    matrices) is positive definite, the joint linear solve gives the exact maximizer. Otherwise
+    the objective is not jointly concave, and one Gauss-Seidel sweep of exact block maximizers
+    is used instead, starting from ``current``. In both cases the new topographies are kept
+    only if the objective does not drop below its value at ``current``.
+
+    Parameters
+    ----------
+    num, den, gbar :
+        As in ``topography_objective``.
+    current : np.ndarray, optional
+        2D array (n_events, n_comp), the topographies of the E step. Default is None (no
+        acceptance check, and the sweep starts from zero).
+
+    Returns
+    -------
+    omega : np.ndarray
+        2D array (n_events, n_comp).
+    status : str
+        ``"joint"`` (joint solve), ``"sweep"`` (Gauss-Seidel sweep) or ``"kept"`` (the update
+        would have lowered the objective, ``current`` is returned).
+    """
+    n_events, n_comp = num.shape
+    hess = np.zeros((n_events * n_comp, n_events * n_comp))
+    for i in range(n_events):
+        hess[i * n_comp : (i + 1) * n_comp, i * n_comp : (i + 1) * n_comp] = den[i]
+    for order, mats in gbar.items():
+        for k, mat in enumerate(mats):
+            rows = slice(k * n_comp, (k + 1) * n_comp)
+            cols = slice((k + order) * n_comp, (k + order + 1) * n_comp)
+            hess[rows, cols] = mat
+            hess[cols, rows] = mat.T
+    start = np.zeros((n_events, n_comp)) if current is None else np.asarray(current, float)
+    try:
+        np.linalg.cholesky(hess)
+        omega = np.linalg.solve(hess, num.ravel()).reshape(n_events, n_comp)
+        status = "joint"
+    except np.linalg.LinAlgError:
+        omega = start.copy()
+        for i in range(n_events):
+            rhs = num[i].copy()
+            for order, mats in gbar.items():
+                if i >= order:
+                    rhs -= mats[i - order].T @ omega[i - order]
+                if i + order <= n_events - 1:
+                    rhs -= mats[i] @ omega[i + order]
+            try:
+                omega[i] = np.linalg.solve(den[i], rhs)
+            except np.linalg.LinAlgError:
+                # No information on this event (for example no posterior mass): keep it.
+                omega[i] = start[i]
+        status = "sweep"
+    if current is not None:
+        q_new = topography_objective(omega, num, den, gbar)
+        q_old = topography_objective(start, num, den, gbar)
+        if not np.isfinite(q_new) or q_new < q_old - 1e-9 * max(1.0, abs(q_old)):
+            return start.copy(), "kept"
+    return omega, status
