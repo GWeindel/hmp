@@ -14,6 +14,7 @@ from . import (
     projectors,
     utils,
     visu,
+    hallucination_metric,
 )
 
 try:
@@ -25,4 +26,4 @@ except PackageNotFoundError:
 __all__ = ["basedata", "patterndata", "projectors", "models",
            "simulations", "utils", "visu", "io", "patterns",
            "distributions" ,"crossvalidation", "estimators",
-           "__version__"]
+           "hallucination_metric", "__version__"]
