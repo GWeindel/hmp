@@ -18,6 +18,7 @@ docs/build
 *egg*
 *.DS_Store
 *.vscode
+.idea/
 .python-version
 .coverage
 
