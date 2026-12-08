@@ -2,7 +2,7 @@ import numpy as np
 from matplotlib import pyplot as plt
 from scipy.optimize import linear_sum_assignment
 
-from .metric import _null_pars
+from .metrics import _null_pars
 
 
 def plot_update_factor(df, value="update_diff", ylabel=None):

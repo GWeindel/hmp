@@ -1,7 +1,7 @@
 """Tests of the hallucination metric (_null_pars)
 """
 
-from hmp.hallucination_metric.metric import _null_pars
+from hmp.evaluation.metrics import _null_pars
 
 import numpy as np
 import pytest

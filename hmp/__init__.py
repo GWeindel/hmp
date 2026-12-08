@@ -14,7 +14,7 @@ from . import (
     projectors,
     utils,
     visu,
-    hallucination_metric,
+    evaluation,
 )
 
 try:
