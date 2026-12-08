@@ -2,7 +2,7 @@ import numpy as np
 from matplotlib import pyplot as plt
 from scipy.optimize import linear_sum_assignment
 
-from .metrics import _null_pars
+from .metrics import null_event_probs
 
 
 def plot_update_factor(df, value="update_diff", ylabel=None):
@@ -40,45 +40,6 @@ def plot_update_factor(df, value="update_diff", ylabel=None):
         ax.set_ylabel("update factor\n(p_full - p_null at peak)")
 
     return ax
-
-
-def null_event_probs(model, pdata, mode="single", cpus=1):
-    """
-    Compute the event probabilities of the fitted model and, for each event, of the corresponding null model.
-
-    Parameters
-    ----------
-    model : fitted model
-    pdata : EEG data
-    mode : {"single", "cumulative"}, default "single"
-    cpus : int, default 1
-        Number of CPUs.
-
-    Returns
-    -------
-    full : xarray.DataArray
-        Event probabilities of the fitted model, dims (trial, sample, event).
-    null : np.ndarray
-        Array of shape (trial, sample, event). For each event `ev`,
-        `null[:, :, ev]` is the probability of `ev` under the null model in which `ev` has been removed.
-    """
-
-    # time parameter
-    tp = np.asarray(model.time_pars)
-    #Event proba under the full model
-    full = model.event_probabilities(pdata, np.asarray(model.channel_pars), tp, cpus=cpus)
-    # Probability of each event at every sample, for every trial
-    full = full.transpose("trial", "sample", "event")
-
-    null = np.zeros(full.shape)
-    nb_events = full.shape[2]
-    for ev in range(nb_events):
-        #Event proba under the null model
-        n = model.event_probabilities(pdata, _null_pars(model, ev, mode), tp, cpus=cpus)
-        #Keep only the probability of the event that was just removed
-        null[:, :, ev] = n.transpose("trial", "sample", "event").values[:, :, ev]
-
-    return full, null
 
 
 def plot_full_vs_null(model, pdata, trials=None, n_trials=5, mode="single", seed=0, cpus=1):
