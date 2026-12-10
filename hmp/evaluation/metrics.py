@@ -12,7 +12,7 @@ def _null_pars(model, ev, mode):
     model : fitted model
     ev : int index of the event to remove
     mode: {"single", "cumulative"}
-        - "single": remove only envent "ev".
+        - "single": remove only event "ev".
         - "cumulative": remove event "ev" and all subsequent events.
 
     Returns
@@ -33,6 +33,64 @@ def _null_pars(model, ev, mode):
     return null_ch
 
 
+def _compute_event_probabilities(model, pdata, mode="single", cpus=1):
+    """
+    Compute event probabilities under the full model and the corresponding null models,
+    as well as their trial log-likelihood.
+
+    Parameters
+    ----------
+    model : fitted model
+    pdata : EEG data
+    mode : {"single", "cumulative"}, default "single"
+    cpus : int, default 1
+        Number of CPUs
+
+    Returns
+    -------
+    full : xarray.DataArray
+        Event probabilities under the fitted model, with dimensions (trial, sample, event).
+
+    null : np.ndarray
+        Null probabilities, with shape (trial, sample, event).
+        null[:, :, ev] contains the probability of event ev under the corresponding null model.
+
+    lk_full : np.ndarray
+        Trial log-likelihoods under the fitted model, shape (trial,).
+
+    lk_null : np.ndarray
+        Trial log-likelihoods under each null model, shape (trial, event).
+
+    """
+
+    #time parameter
+    tp = np.asarray(model.time_pars)
+    ch = np.asarray(model.channel_pars)
+
+    #event proba under the full model
+    full = model.event_probabilities(pdata, ch, tp, cpus=cpus)
+
+    #log-likelihood of each trial under the full model
+    lk_full = np.asarray(full.attrs["trial_lkh"], dtype=float)
+
+    #probability of each event at every sample, for every trial
+    full = full.transpose("trial", "sample", "event")
+
+    n_trials, _, n_events = full.shape
+
+    null = np.zeros(full.shape)
+    lk_null = np.zeros((n_trials, n_events))
+    #build one null model per event
+    for ev in range(n_events):
+        #event proba under the null model
+        n = model.event_probabilities(pdata, _null_pars(model, ev, mode), tp, cpus=cpus)
+        #log-likelihood of each trial under the null model
+        lk_null[:, ev] = np.asarray(n.attrs["trial_lkh"], dtype=float)
+        #keep only the probability of the event that was just removed
+        null[:, :, ev] = n.transpose("trial", "sample", "event").values[:, :, ev]
+    return full, null, lk_full, lk_null
+
+
 def event_update(model, pdata, mode="single", eps=1e-12, cpus=1):
     """
     Compare event probabilities from the full (fitted) model with those of a
@@ -43,8 +101,8 @@ def event_update(model, pdata, mode="single", eps=1e-12, cpus=1):
     model : fitted model
     pdata : EEG data
     mode : {"single", "cumulative"}, default "single"
-        - "single": remove only event e.
-        - "cumulative": remove event e and all later events.
+        - "single": remove only event ev.
+        - "cumulative": remove event ev and all later events.
     eps : float, default 1e-12
         Lower bound to avoid division by zero.
     cpus : int, default 1
@@ -66,48 +124,35 @@ def event_update(model, pdata, mode="single", eps=1e-12, cpus=1):
         - lkh_gain:     trial log-likelihood of the fitted model minus the null model
 
     """
-    ch, tp = np.asarray(model.channel_pars), np.asarray(model.time_pars)  # (group, event, channel)
-
-    n_events = ch.shape[1]
-
-    #Event probabilities under the full model
-    full = model.event_probabilities(pdata, ch, tp, cpus=cpus)
-    # Probabilities of each event at every sample, for every trial
-    pf = full.transpose("trial", "sample", "event").values
-    # log-likelihood of each trial under the full model
-    lk_full = np.asarray(full.attrs["trial_lkh"], dtype=float)
-
-    n_trials = pf.shape[0]
-    trial_indices = np.arange(n_trials)
+    #compute probabilities and log-likelihoods under the full and null models
+    full, null, lk_full, lk_null = _compute_event_probabilities(model, pdata, mode, cpus)
+    #convert to numpy array
+    pf = full.values
+    n_trials, _, n_events = pf.shape
+    #trial indices
+    trials = np.arange(n_trials)
 
     result = []
-    # Build one null model per event and compare it with the full model
+    #compare the full model with the corresponding null model for each event
     for ev in range(n_events):
-        null_ch = _null_pars(model, ev, mode)
 
-        #Event probabilities under the null model
-        null = model.event_probabilities(pdata, null_ch, tp, cpus=cpus)
-        # Probabilities of each event at every sample, for every trial
-        pn = null.transpose("trial", "sample", "event").values
-        # log-likelihood of each trial under the null model
-        lk_null = np.asarray(null.attrs["trial_lkh"], dtype=float)
-
-        #For each trial, find the sample where event "ev" is the most probable
+        #for each trial, find the sample where event "ev" is the most probable
         event_probs = pf[:, :, ev]
         peak = event_probs.argmax(1)
 
-        # extract probability at the peak
-        p_full, p_null = pf[trial_indices, peak, ev], pn[trial_indices, peak, ev]
+        #extract probability at the peak
+        p_full = pf[trials, peak, ev]
+        p_null = null[trials, peak, ev]
 
         proba_diff = p_full - p_null
         proba_ratio = p_full / np.maximum(p_null, eps)
         relative_diff = proba_diff / np.maximum(p_null, eps)
-        likelihood_gain = lk_full - lk_null
+        likelihood_gain = lk_full - lk_null[:, ev]
 
         event_result = pd.DataFrame({
             "n_events": n_events,
             "event": ev + 1,
-            "trial": trial_indices,
+            "trial": trials,
             "peak": peak,
             "p_full": p_full,
             "p_null": p_null,
@@ -118,7 +163,7 @@ def event_update(model, pdata, mode="single", eps=1e-12, cpus=1):
         })
         result.append(event_result)
 
-    # concatenate every thing into a dataframe, replace infinite value with NaN (when log-likelihood calculation failed)
+    #concatenate every thing into a dataframe, replace infinite value with NaN (when log-likelihood calculation failed)
     return pd.concat(result, ignore_index=True).replace([np.inf, -np.inf], np.nan)
 
 
@@ -167,21 +212,7 @@ def null_event_probs(model, pdata, mode="single", cpus=1):
         `null[:, :, ev]` is the probability of `ev` under the null model in which `ev` has been removed.
     """
 
-    # time parameter
-    tp = np.asarray(model.time_pars)
-    #Event proba under the full model
-    full = model.event_probabilities(pdata, np.asarray(model.channel_pars), tp, cpus=cpus)
-    # Probability of each event at every sample, for every trial
-    full = full.transpose("trial", "sample", "event")
-
-    null = np.zeros(full.shape)
-    nb_events = full.shape[2]
-    for ev in range(nb_events):
-        #Event proba under the null model
-        n = model.event_probabilities(pdata, _null_pars(model, ev, mode), tp, cpus=cpus)
-        #Keep only the probability of the event that was just removed
-        null[:, :, ev] = n.transpose("trial", "sample", "event").values[:, :, ev]
-
+    full, null, _, _ = _compute_event_probabilities(model, pdata, mode, cpus)
     return full, null
 
 def flag_hallucinations(df, update_factor_frac=0.25, min_update_factor=0.002):

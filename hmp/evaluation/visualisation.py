@@ -26,10 +26,10 @@ def plot_update_factor(df, value="update_diff", ylabel=None):
 
     _, ax = plt.subplots(figsize=(7, 3.5))
 
-    #One column per event, one row per trial
+    #one column per event, one row per trial
     wide = df.pivot(index="trial", columns="event", values=value)  # (trial, event)
 
-    #Drop NaN before plotting
+    #drop NaN before plotting
     ax.boxplot([wide[e].dropna() for e in wide.columns], positions=wide.columns, widths=0.5)
 
     ax.axhline(0, ls="--", c="grey")
@@ -66,33 +66,33 @@ def plot_full_vs_null(model, pdata, trials=None, n_trials=5, mode="single", seed
     -------
     The figure
     """
-    # calculate proba
+    #calculate proba
     full, null = null_event_probs(model, pdata, mode, cpus)
 
     pf = full.values
     nb_events = pf.shape[2]
     sfreq = full.attrs["sfreq"]
 
-    # select the trial to plot
+    #select the trial to plot
     if trials is None:
         trials = np.random.default_rng(seed).choice(pf.shape[0], min(n_trials, pf.shape[0]), replace=False)
 
-    # one color per event
+    #one color per event
     colors = plt.cm.rainbow(np.linspace(0, 1, nb_events))
-    # convert to millisececonds
+    #convert to millisececonds
     t = np.arange(pf.shape[1]) * 1000 / sfreq
 
-    # one subplot for each trial
+    #one subplot for each trial
     fig, ax = plt.subplots(len(trials), 1, sharex=True, figsize=(9, 1.8 * len(trials)), squeeze=False)
     ax = ax[:, 0]
-    # plot each event for each trial
+    #plot each event for each trial
     for a, tr in zip(ax, trials):
         for ev in range(nb_events):
-            # full model
+            #full model
             a.plot(t, pf[tr, :, ev], color=colors[ev], label=f"Event {ev + 1}")
-            # null model
+            #null model
             a.plot(t, null[tr, :, ev], ls="--", color=colors[ev])
-            # mark the peak proba
+            #mark the peak proba
             pk = pf[tr, :, ev].argmax()
             a.plot(t[pk], pf[tr, pk, ev], "o", color=colors[ev], markersize=4)
 
@@ -125,20 +125,20 @@ def match_to_truth(d, positions, n_true):
             ordered by median peak position.
     """
 
-    # reshape datas
+    #reshape datas
     peaks = d.pivot(index="trial", columns="event", values="peak")
 
-    # convert position into array
+    #convert position into array
     pos = np.asarray(positions)  # (trial, true event)
 
-    # calculate the matching costs, the median absolute difference between every fitted event and every true event
+    #calculate the matching costs, the median absolute difference between every fitted event and every true event
     cost = np.median(np.abs(peaks.to_numpy()[:, :, None] - pos[:, None, :]), axis=0)
-    # find optimal assignment
+    #find optimal assignment
     fitted, true = linear_sum_assignment(cost)  # one fitted event per true event
 
-    # label the fitted events with the number of their true event
+    #label the fitted events with the number of their true event
     columns = {peaks.columns[f]: t + 1 for f, t in zip(fitted, true)}
-    # extras events get their own column
+    #extras events get their own column
     extras = peaks.drop(columns=list(columns)).median().sort_values().index
     columns.update({e: n_true + 1 + k for k, e in enumerate(extras)})
     return columns
