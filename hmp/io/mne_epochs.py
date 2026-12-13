@@ -26,53 +26,58 @@ def read_mne_epochs(
     preprocessing_fn: Optional[Callable] = None,
     verbose: bool | str = True,
     cpus: int = 1,
-) -> Dataset:
+) -> tuple[Dataset, Info]:
     """Read .bdf or .fif continuous recordings using MNE/MNE-BIDS functions.
-
+    
     Parameters
     ----------
-    recordings: list
-        List of the paths to the recordings to load
+    recordings : list
+        List of the paths to the recordings to load.
     subj_name : list
-        List of subject names
-    montage: str or mne.channels.DigMontage
-        Either an MNE DigMontage or a string for a bulit-in MNE montage (see
-        mne.channels.get_builtin_montages()) that is applied to all recordings.
-    preprocessing_kwargs: dict
-        arguments to be passed to the preprocessing functions. If no
-        'preprocessing_fn' is specified, only the following keys are relevant:
-            highpass : float
-                high pass filter provided to MNE's filtering function
-            lowpass : float
-                lowpass filter provided to MNE's filtering function
-            sfreq: float
-                Desired sampling frequency, can only be lower or equal to the one of the data.
-                The downsampling is performed on the raw data which can result in time jitter
-                in the event triggers. This is minimzed in HMP by providing the events to the
-                resampling function. Users who prefer to perform that at the epoch level can use
-                the 'decim' argument in epoching_kargs
-            reference: str
-                Electrodes or method to use for referencing (see mne.set_eeg_reference).
-                Average (common reference) or REST are highly recommended to fit HMP models.
-            pick_channels: list of str
-                Channels to use, can be list of channel names or 'eeg'/'meg'
-    dtype: np.DTypeLike
-        Precision, use np.float32 or np.int64
+        List of subject names.
+    montage : str or mne.channels.DigMontage
+        Either an MNE DigMontage or a string for a built-in MNE montage (see
+        :func:`mne.channels.get_builtin_montages`) that is applied to all
+        recordings.
+    preprocessing_kwargs : dict
+        Arguments to be passed to the preprocessing functions. If no
+        ``preprocessing_fn`` is specified, only the following keys are relevant:
+    
+        - ``highpass`` : float
+          High pass filter provided to MNE's filtering function.
+        - ``lowpass`` : float
+          Low pass filter provided to MNE's filtering function.
+        - ``sfreq`` : float
+          Desired sampling frequency, can only be lower or equal to the one of
+          the data. The downsampling is performed on the raw data which can
+          result in time jitter in the event triggers. This is minimized in HMP
+          by providing the events to the resampling function. Users who prefer
+          to perform that at the epoch level can use the ``decim`` argument in
+          ``epoching_kwargs``.
+        - ``reference`` : str
+          Electrodes or method to use for referencing (see
+          :func:`mne.set_eeg_reference`). Average (common reference) or REST are
+          highly recommended to fit HMP models.
+        - ``pick_channels`` : list of str
+          Channels to use, can be a list of channel names or ``'eeg'``/``'meg'``.
+    dtype : numpy.typing.DTypeLike
+        Precision, use :class:`numpy.float32` or :class:`numpy.int64`.
     cpus : int
-        How many cpus to use. If > 1 process several datasets in parallel
-    preprocessing_fn: callable
-        A user defined function preprocessing the raw data before epoching.
-    verbose : bool | str, default=True
-        Whether to display messages. also supports MNE logging syntax:
-        DEBUG, INFO, WARNING, ERROR, or CRITICAL
-
+        How many CPUs to use. If > 1, process several datasets in parallel.
+    preprocessing_fn : callable
+        A user-defined function preprocessing the raw data before epoching.
+    verbose : bool or str, default=True
+        Whether to display messages. Also supports MNE logging syntax:
+        ``DEBUG``, ``INFO``, ``WARNING``, ``ERROR``, or ``CRITICAL``.
+    
     Returns
     -------
     epoch_data : xarray.Dataset
-        An xarray Dataset containing the processed EEG/MEG data, events, channels, and participants.
-        Metadata and epoch indices are preserved.
-    info: mne.Info
-        Mock info object containing channel positions for plotting with HMP functions
+        An xarray Dataset containing the processed EEG/MEG data, events,
+        channels, and participants. Metadata and epoch indices are preserved.
+    info : mne.Info
+        Info object containing channel positions for plotting with HMP
+        functions.
     """
     set_log_level(verbose)
 

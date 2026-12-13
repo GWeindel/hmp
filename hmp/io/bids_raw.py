@@ -31,93 +31,115 @@ def read_bids_raw(
     preprocessing_fn: Optional[Callable] = None,
     verbose: bool | str = True,
     cpus: int = 1,
-) -> Dataset:
-    """Read BIDS formated EEG/MEG data format using MNE/MNE-BIDS functions.
-
+) -> tuple[Dataset, Info]:
+    """
+    Read EEG/MEG data from a BIDS dataset using MNE and MNE-BIDS.
+    
     Parameters
     ----------
     bids_kwargs : dict
-        Keyword arguments passed to ``mne_bids.find_matching_paths`` to
-        locate BIDS files in the dataset. The dictionary may contain any
-        of the entity filters supported by the BIDS specification.
-        Relevant keys:
-            root : str
-                Mandatory key fot the BIDS dataset root path
-            datatype : list of str | None
-                BIDS datatype to match (e.g., ``'eeg'``, ``'meg'``)
-            subjects : list of str | None
-                BIDS subject(s) to match (``sub`` entity).
-            sessions : list of str | None
-                BIDS session(s) to match (``ses`` entity).
-            tasks : list of str | None
-                Task label(s) to match (``task`` entity).
-            acquisitions : list of str | None
-                Acquisition label(s) (``acq`` entity).
-            runs : list of str | None
-                Run number(s) (``run`` entity).
-            processings : list of str | None
-                Processing label(s) (``proc`` entity).
-            recordings : list of str | None
-                Recording label(s) (``recording`` entity).
+        Keyword arguments passed to ``mne_bids.find_matching_paths``
+        to locate BIDS files.
+    
+        Relevant keys include:
+    
+        - ``root`` (str): Path to the BIDS dataset root.
+        - ``datatypes`` (list of str): BIDS datatype to match
+          (e.g., ``'eeg'`` or ``'meg'``).
+        - ``subjects`` (list of str, optional): Subject identifiers.
+        - ``sessions`` (list of str, optional): Session identifiers.
+        - ``tasks`` (list of str, optional): Task labels.
+        - ``acquisitions`` (list of str, optional): Acquisition labels.
+        - ``runs`` (list of str, optional): Run identifiers.
+        - ``processings`` (list of str, optional): Processing labels.
+        - ``recordings`` (list of str, optional): Recording labels.
+    
     centering_id : dict
-        Dictionary mapping stimulus description (keys) to event codes (values).
-    event_id : dict
-        Dictionary mapping non-centering events description (keys) to event codes (values).
-    montage: str or mne.channels.DigMontage
-        Either an MNE DigMontage or a string for a bulit-in MNE montage (see
-        mne.channels.get_builtin_montages()) that is applied to all recordings.
-    preprocessing_kwargs: dict
-        arguments to be passed to the preprocessing functions. If no
-        'preprocessing_fn' is specified, only the following keys are relevant:
-            highpass : float
-                high pass filter provided to MNE's filtering function
-            lowpass : float
-                lowpass filter provided to MNE's filtering function
-            sfreq: float
-                Desired sampling frequency, can only be lower or equal to the one of the data.
-                The downsampling is performed on the raw data which can result in time jitter
-                in the event triggers. This is minimzed in HMP by providing the events to the
-                resampling function. Users who prefer to perform that at the epoch level can use
-                the 'decim' argument in epoching_kargs
-            reference: str
-                Electrodes or method to use for referencing (see mne.set_eeg_reference).
-                Average (common reference) or REST are highly recommended to fit HMP models.
-            pick_channels: list of str
-                Channels to use, can be list of channel names or 'eeg'/'meg'
-    epoching_kargs: dict
-        Dict of named arguments to be passed to the mne.Epoch class.
-        Relevant keys:
-            proj : bool, optional
-                Whether to apply projection. Default is False.
-            baseline : tuple or None, optional
-                Baseline correction interval. Default is (None, 0).
-            detrend : int or None, optional
-                Detrending parameter. Default is None.
-            on_missing : {'warn', 'ignore', 'raise'}, optional
-                Behavior when events are missing. Default is 'warn'.
-            event_repeated : {'drop', 'merge'}, optional
-                How to handle repeated events. Default is 'drop'.
-            reject_by_annotation : bool, optional
-                Whether to reject epochs based on annotations. Default is False.
-            decim : int, optional
-                Whether to downsample the epochs through decimation.
-    dtype: np.DTypeLike
-        Precision, use np.float32 or np.int64
-    preprocessing_fn: callable, optional
-        A user defined function preprocessing the raw data before epoching.
-    cpus : int
-        How many cpus to use. If > 1 process several datasets in parallel
-    verbose : bool | str, default=True
-        Whether to display messages. also supports MNE logging syntax:
-        DEBUG, INFO, WARNING, ERROR, or CRITICAL
-
+        Dictionary mapping stimulus descriptions to event codes.
+    
+    event_id : dict, optional
+        Dictionary mapping non-centering event descriptions to event codes.
+    
+    montage : str or mne.channels.DigMontage or None, optional
+        MNE DigMontage or name of a built-in MNE montage applied
+        to all recordings.
+    
+    epoching_kwargs : dict, optional
+        Keyword arguments passed to the MNE epoching functions.
+    
+        Relevant keys include:
+    
+        - ``proj`` (bool): Whether to apply projections.
+          Default is False.
+        - ``baseline`` (tuple or None): Baseline correction interval.
+          Default is (None, 0).
+        - ``detrend`` (int or None): Detrending parameter.
+          Default is None.
+        - ``on_missing`` (str): Behavior when events are missing.
+          Default is ``'warn'``.
+        - ``event_repeated`` (str): Handling of repeated events.
+          Default is ``'drop'``.
+        - ``reject_by_annotation`` (bool): Whether to reject epochs
+          based on annotations. Default is False.
+        - ``decim`` (int): Epoch decimation factor.
+    
+    preprocessing_kwargs : dict, optional
+        Keyword arguments passed to the preprocessing functions.
+    
+        When ``preprocessing_fn`` is None, relevant keys include:
+    
+        - ``highpass`` (float): High-pass filter cutoff frequency.
+        - ``lowpass`` (float): Low-pass filter cutoff frequency.
+        - ``sfreq`` (float): Desired sampling frequency.
+          Must not exceed the original sampling frequency.
+        - ``reference`` (str): EEG referencing method or electrodes.
+          Average reference or REST are recommended for HMP.
+        - ``pick_channels`` (list of str or str): Channels to retain,
+          including ``'eeg'`` or ``'meg'``.
+    
+        Downsampling is performed on continuous data.
+        Event timing is preserved by passing events to the
+        resampling function.
+    
+    dtype : numpy.dtype, optional
+        Numerical precision used to store the processed data.
+        Default is ``np.float32``.
+    
+    preprocessing_fn : callable or None, optional
+        User-defined function for preprocessing continuous data
+        before epoching.
+    
+    verbose : bool or str, optional
+        Whether to display processing messages.
+    
+        Also supports MNE logging levels:
+        ``'DEBUG'``, ``'INFO'``, ``'WARNING'``,
+        ``'ERROR'``, and ``'CRITICAL'``.
+    
+    cpus : int, optional
+        Number of CPUs used for parallel processing.
+        Default is 1.
+    
     Returns
     -------
     epoch_data : xarray.Dataset
-        An xarray Dataset containing the processed EEG/MEG data, events, channels, and participants.
+        Dataset containing processed EEG/MEG data, events,
+        channels, and participant information.
+    
         Metadata and epoch indices are preserved.
-    info: mne.Info
-        Mock info object containing channel positions for plotting with HMP functions
+    
+    info : mne.Info
+        MNE information object containing channel positions
+        and other metadata required for HMP visualization.
+    
+    Notes
+    -----
+    The function reads BIDS recordings, applies preprocessing,
+    extracts events, creates epochs, and combines recordings
+    into an xarray Dataset.
+    
+    When ``preprocessing_fn`` is provided, it replaces the
+    default preprocessing procedure.
     """
     set_log_level(verbose)
     # Dict integrity check

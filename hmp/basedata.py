@@ -1,29 +1,37 @@
 """Builds the base data object to be used in HMP, including preprocessing and projections.
 
-BaseData is typically initialized through the function 'from_io'.
+``BaseData`` is typically initialized through the function ``from_io``.
 
-Option 1, first build an object with from_io(io_data), then apply operations
-in the following order:
+Option 1: first build an object with ``from_io(io_data)``, then apply the
+operations in the following order::
 
- hmp_data = hmp.basedata.from_io(io_data)
- hmp_data.crop_reject_epochs(duration_id='response_time')
- hmp_data.project(hmp.projectors.PCA(n_comp=10))
- hmp_data.apply_variance_ops()
+    hmp_data = hmp.basedata.from_io(io_data)
+    hmp_data.crop_reject_epochs(duration_id='response_time')
+    hmp_data.project(hmp.projectors.PCA(n_comp=10))
+    hmp_data.apply_variance_ops()
 
-Option 2: use the default pipeline with:
- hmp_data = hmp.basedata.default(io_data,duration_id='response_time',n_comp=10)
+Option 2: use the default pipeline::
+
+    hmp_data = hmp.basedata.default(
+        io_data, duration_id='response_time', n_comp=10
+    )
 
 Includes methods to:
-    1. Reject durations whose interval exceeds lower and upper interval limits
-       (`min_duration` and `max_duration`).
-        Reject epochs whose amplitude exceeds a threshold on any electrode.
-        For valid epochs crop the data up to `duration`
-        Center the data using samples from baseline up to `duration`.
-    2. Project channels to new virtual channel, either based on PCA,
-        an arbitrary linear combination of channels,
-        or the identity of the channels.
-    3. Whiten the components,  standardize the components for each recording (False by Default)
-        and standardize each trial's variance (`common_variance`).
+
+1. Reject durations whose interval exceeds lower and upper interval limits
+   (``min_duration`` and ``max_duration``):
+
+   - Reject epochs whose amplitude exceeds a threshold on any electrode.
+   - For valid epochs, crop the data up to ``duration``.
+   - Center the data using samples from baseline up to ``duration``.
+
+2. Project channels to new virtual channels, either based on PCA, an
+   arbitrary linear combination of channels, or the identity of the
+   channels.
+
+3. Whiten the components, standardize the components for each recording
+   (``False`` by default), and standardize each trial's variance
+   (``common_variance``).
 """
 
 from copy import deepcopy

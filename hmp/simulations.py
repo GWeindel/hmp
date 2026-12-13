@@ -69,31 +69,33 @@ def simulate(  # noqa  # Might need to be refactored.
     event_length_samples: list = None,
     proportions: list = None,
 ) -> list:
-    """
-    Simulate n_trials of EEG and/or MEG using MNE's tools based on the specified sources.
-
+    """Simulate n_trials of EEG and/or MEG using MNE's tools based on the specified sources.
+    
     Parameters
     ----------
     sources : list
         2D or 3D list with dimensions (n_subjects * ) sources * source_parameters.
         Source parameters should contain:
-        - the name of the source (see the output of available_sources()).
-        - the duration of the event (in frequency, usually 10Hz).
-        - the amplitude or strength of the signal from the source, expressed in nAM (e.g., 1e-8 ).
-        - the duration of the preceding stage as a scipy.stats distribution
-          (e.g., scipy.stats.gamma(a, scale)).
+    
+        - the name of the source (see the output of ``available_sources()``).
+        - the duration of the event (in frequency, usually 10 Hz).
+        - the amplitude or strength of the signal from the source, expressed in
+          nAM (e.g., ``1e-8``).
+        - the duration of the preceding stage as a ``scipy.stats`` distribution
+          (e.g., ``scipy.stats.gamma(a, scale)``).
     n_trials : int
         Number of trials to simulate.
     n_jobs : int
-        Number of jobs to use with MNE's function (multithreading).
+        Number of jobs to use with MNE's functions (multithreading).
     file : str
         Name of the file to be saved (number of the subject will be added).
     relations : list, optional
-        List of integers describing to which previous event each event is connected.
-        1 means stimulus, 2 means one event after stimulus, etc.
+        List of integers describing to which previous event each event is
+        connected. 1 means stimulus, 2 means one event after stimulus, etc.
         One event cannot be connected to an upcoming one.
     data_type : str, optional
-        Type of data to simulate. Options are "eeg", "meg", or "eeg/meg". Default is "eeg".
+        Type of data to simulate. Options are ``"eeg"``, ``"meg"``, or
+        ``"eeg/meg"``. Default is ``"eeg"``.
     n_subj : int, optional
         Number of subjects to simulate. Default is 1.
     path : str, optional
@@ -104,27 +106,30 @@ def simulate(  # noqa  # Might need to be refactored.
         Whether to display MNE's output. Default is False.
     noise : bool, optional
         Whether to add noise to the simulated sources. Default is True.
-    times : np.ndarray, optional
-        Deterministic simulation of event transition times. Format is (n_sources, n_trials).
+    times : numpy.ndarray, optional
+        Deterministic simulation of event transition times. Format is
+        ``(n_sources, n_trials)``.
     seed : int, optional
         Random seed for reproducibility. Default is None.
     sfreq : float, optional
         Sampling frequency in Hz. Default is 100.0.
     save_snr : bool, optional
-        Whether to save the signal-to-noise ratio (SNR) at peak value and electrode noise.
-        Default is False.
+        Whether to save the signal-to-noise ratio (SNR) at peak value and
+        electrode noise. Default is False.
     save_noiseless : bool, optional
-        Whether to save the noiseless version of the simulated data. Default is False.
+        Whether to save the noiseless version of the simulated data.
+        Default is False.
     event_length_samples : list, optional
-        List of event lengths in samples for each source (e.g. to simulate longer sinewaves).
-        Default is None.
+        List of event lengths in samples for each source (e.g. to simulate
+        longer sine waves). Default is None.
     proportions : list, optional
         List of proportions of trials with each source. Default is None.
-
+    
     Returns
     -------
-    list
-        A list of file names (file + number of subject) and associated metadata.
+    files : list
+        A list of file names (``file`` + subject number) and associated
+        metadata.
     """
     os.environ["SUBJECTS_DIR"] = op.join(root,'simulation_parameters')
     path = op.join(os.getcwd(), path)
