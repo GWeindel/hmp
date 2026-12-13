@@ -19,14 +19,13 @@ Outline of the documentation:
    :caption: FAQ
    :maxdepth: 1
 
-   notebooks/demo/FAQ
+   notebooks/FAQ
 
 .. toctree::
    :caption: Installation
    :maxdepth: 2
 
    installation
-
 
 .. toctree::
    :caption: Demo
@@ -40,7 +39,8 @@ Outline of the documentation:
 
    api/hmp
 
-Indices and tables
+
+Indices and Tables
 ==================
 
 * :ref:`genindex`

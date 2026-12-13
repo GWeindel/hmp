@@ -1,5 +1,5 @@
- Basic event model
-------------------------
+Basic Event Model
+-----------------
 
 .. automodule:: hmp.models.event
    :members:
@@ -7,15 +7,16 @@
    :undoc-members:
 
 
-Eliminative estimation method
---------------------------
+Eliminative Estimation Method
+-----------------------------
 
 .. automodule:: hmp.models.eliminative
    :members:
    :show-inheritance:
    :undoc-members:
 
-Cumulative estimation method
+
+Cumulative Estimation Method
 ----------------------------
 
 .. automodule:: hmp.models.cumulative
