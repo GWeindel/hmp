@@ -2,11 +2,12 @@
 
 This module provides functions for preprocessing either raw or epoched data
 """
+from warnings import warn
+
 import numpy as np
 import xarray as xr
-from warnings import warn
 from mne import Epochs, EpochsArray, Info, pick_info, pick_types
-from mne.channels import DigMontage, make_standard_montage, get_builtin_montages
+from mne.channels import DigMontage, get_builtin_montages, make_standard_montage
 from mne.epochs import EpochsFIF
 from mne.io.constants import FIFF
 from mne.io.fiff.raw import Raw

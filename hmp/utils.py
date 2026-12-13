@@ -1,9 +1,9 @@
 """Functions to transform the input data and the estimates."""
 
 import multiprocessing as mp
+import sys
 from typing import Callable
 
-import sys
 import numpy as np
 import xarray as xr
 from numpy.random import RandomState
