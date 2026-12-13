@@ -3,6 +3,7 @@
 import multiprocessing as mp
 from typing import Callable
 
+import sys
 import numpy as np
 import xarray as xr
 from numpy.random import RandomState
@@ -437,7 +438,4 @@ def _define_random_state(seed=None):
     return random_state
 
 def _get_mp_context():
-    available_methods = mp.get_all_start_methods()
-    for method in ["fork", "forkserver", "spawn"]:
-        if method in available_methods:
-            return mp.get_context(method)
+    return mp.get_context("forkserver" if sys.platform.startswith("linux") else "spawn")
