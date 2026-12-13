@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 import numpy as np
-from mne import events_from_annotations, find_events, set_log_level
+from mne import Info, events_from_annotations, find_events, set_log_level
 from mne.channels import DigMontage
 from mne.io import read_raw_bdf, read_raw_fif
 from numpy.typing import DTypeLike
@@ -33,7 +33,7 @@ def read_mne_raw(# noqa: PLR0913, PLR0917
     cpus: int = 1,
 ) -> tuple[Dataset, Info]:
     """Read .bdf or .fif continuous recordings using MNE/MNE-BIDS functions.
-    
+
     Parameters
     ----------
     recordings : list
@@ -57,7 +57,7 @@ def read_mne_raw(# noqa: PLR0913, PLR0917
     epoching_kwargs : dict, optional
         Dict of named arguments to be passed to the :class:`mne.Epochs` class.
         Relevant keys:
-    
+
         - ``proj`` : bool
           Whether to apply projection. Default is False.
         - ``baseline`` : tuple or None
@@ -76,7 +76,7 @@ def read_mne_raw(# noqa: PLR0913, PLR0917
         Arguments to be passed to the preprocessing functions. If no
         ``preprocessing_fn`` is specified, only the following keys are
         relevant:
-    
+
         - ``highpass`` : float
           High pass filter provided to MNE's filtering function.
         - ``lowpass`` : float
@@ -104,7 +104,7 @@ def read_mne_raw(# noqa: PLR0913, PLR0917
         ``DEBUG``, ``INFO``, ``WARNING``, ``ERROR``, or ``CRITICAL``.
     cpus : int, optional
         How many CPUs to use. If > 1, process several datasets in parallel.
-    
+
     Returns
     -------
     epoch_data : xarray.Dataset

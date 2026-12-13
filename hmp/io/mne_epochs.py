@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 import numpy as np
-from mne import read_epochs, set_log_level
+from mne import Info, read_epochs, set_log_level
 from mne.channels import DigMontage
 from numpy.typing import DTypeLike
 from xarray import Dataset
@@ -28,7 +28,7 @@ def read_mne_epochs(
     cpus: int = 1,
 ) -> tuple[Dataset, Info]:
     """Read .bdf or .fif continuous recordings using MNE/MNE-BIDS functions.
-    
+
     Parameters
     ----------
     recordings : list
@@ -42,7 +42,7 @@ def read_mne_epochs(
     preprocessing_kwargs : dict
         Arguments to be passed to the preprocessing functions. If no
         ``preprocessing_fn`` is specified, only the following keys are relevant:
-    
+
         - ``highpass`` : float
           High pass filter provided to MNE's filtering function.
         - ``lowpass`` : float
@@ -69,7 +69,7 @@ def read_mne_epochs(
     verbose : bool or str, default=True
         Whether to display messages. Also supports MNE logging syntax:
         ``DEBUG``, ``INFO``, ``WARNING``, ``ERROR``, or ``CRITICAL``.
-    
+
     Returns
     -------
     epoch_data : xarray.Dataset

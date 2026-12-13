@@ -70,13 +70,13 @@ def simulate(  # noqa  # Might need to be refactored.
     proportions: list = None,
 ) -> list:
     """Simulate n_trials of EEG and/or MEG using MNE's tools based on the specified sources.
-    
+
     Parameters
     ----------
     sources : list
         2D or 3D list with dimensions (n_subjects * ) sources * source_parameters.
         Source parameters should contain:
-    
+
         - the name of the source (see the output of ``available_sources()``).
         - the duration of the event (in frequency, usually 10 Hz).
         - the amplitude or strength of the signal from the source, expressed in
@@ -124,7 +124,7 @@ def simulate(  # noqa  # Might need to be refactored.
         longer sine waves). Default is None.
     proportions : list, optional
         List of proportions of trials with each source. Default is None.
-    
+
     Returns
     -------
     files : list

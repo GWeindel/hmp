@@ -10,7 +10,7 @@ from typing import Callable, Optional
 import mne_bids
 import numpy as np
 import pandas as pd
-from mne import events_from_annotations, set_log_level
+from mne import Info, events_from_annotations, set_log_level
 from mne.channels import DigMontage
 from mne_bids.config import ALLOWED_DATATYPE_EXTENSIONS
 from numpy.typing import DTypeLike
@@ -34,15 +34,15 @@ def read_bids_raw(
 ) -> tuple[Dataset, Info]:
     """
     Read EEG/MEG data from a BIDS dataset using MNE and MNE-BIDS.
-    
+
     Parameters
     ----------
     bids_kwargs : dict
         Keyword arguments passed to ``mne_bids.find_matching_paths``
         to locate BIDS files.
-    
+
         Relevant keys include:
-    
+
         - ``root`` (str): Path to the BIDS dataset root.
         - ``datatypes`` (list of str): BIDS datatype to match
           (e.g., ``'eeg'`` or ``'meg'``).
@@ -53,22 +53,22 @@ def read_bids_raw(
         - ``runs`` (list of str, optional): Run identifiers.
         - ``processings`` (list of str, optional): Processing labels.
         - ``recordings`` (list of str, optional): Recording labels.
-    
+
     centering_id : dict
         Dictionary mapping stimulus descriptions to event codes.
-    
+
     event_id : dict, optional
         Dictionary mapping non-centering event descriptions to event codes.
-    
+
     montage : str or mne.channels.DigMontage or None, optional
         MNE DigMontage or name of a built-in MNE montage applied
         to all recordings.
-    
+
     epoching_kwargs : dict, optional
         Keyword arguments passed to the MNE epoching functions.
-    
+
         Relevant keys include:
-    
+
         - ``proj`` (bool): Whether to apply projections.
           Default is False.
         - ``baseline`` (tuple or None): Baseline correction interval.
@@ -82,12 +82,12 @@ def read_bids_raw(
         - ``reject_by_annotation`` (bool): Whether to reject epochs
           based on annotations. Default is False.
         - ``decim`` (int): Epoch decimation factor.
-    
+
     preprocessing_kwargs : dict, optional
         Keyword arguments passed to the preprocessing functions.
-    
+
         When ``preprocessing_fn`` is None, relevant keys include:
-    
+
         - ``highpass`` (float): High-pass filter cutoff frequency.
         - ``lowpass`` (float): Low-pass filter cutoff frequency.
         - ``sfreq`` (float): Desired sampling frequency.
@@ -96,48 +96,48 @@ def read_bids_raw(
           Average reference or REST are recommended for HMP.
         - ``pick_channels`` (list of str or str): Channels to retain,
           including ``'eeg'`` or ``'meg'``.
-    
+
         Downsampling is performed on continuous data.
         Event timing is preserved by passing events to the
         resampling function.
-    
+
     dtype : numpy.dtype, optional
         Numerical precision used to store the processed data.
         Default is ``np.float32``.
-    
+
     preprocessing_fn : callable or None, optional
         User-defined function for preprocessing continuous data
         before epoching.
-    
+
     verbose : bool or str, optional
         Whether to display processing messages.
-    
+
         Also supports MNE logging levels:
         ``'DEBUG'``, ``'INFO'``, ``'WARNING'``,
         ``'ERROR'``, and ``'CRITICAL'``.
-    
+
     cpus : int, optional
         Number of CPUs used for parallel processing.
         Default is 1.
-    
+
     Returns
     -------
     epoch_data : xarray.Dataset
         Dataset containing processed EEG/MEG data, events,
         channels, and participant information.
-    
+
         Metadata and epoch indices are preserved.
-    
+
     info : mne.Info
         MNE information object containing channel positions
         and other metadata required for HMP visualization.
-    
+
     Notes
     -----
     The function reads BIDS recordings, applies preprocessing,
     extracts events, creates epochs, and combines recordings
     into an xarray Dataset.
-    
+
     When ``preprocessing_fn`` is provided, it replaces the
     default preprocessing procedure.
     """
