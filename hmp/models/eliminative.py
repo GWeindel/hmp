@@ -179,7 +179,8 @@ class EliminativeMethod(BaseModel):
             lkh, prob = event_model.transform(pattern_data, cpus=cpus)
             likelihoods.append(lkh)
             event_probs.append(prob)
-        xr_eventprobs = xr.concat(event_probs, dim=pd.Index(list(self.submodels), name="n_events"))
+        xr_eventprobs = xr.concat(event_probs, dim=pd.Index(list(self.submodels), name="n_events"),
+                                 join='outer')
         return likelihoods, xr_eventprobs
 
     def _concatted_attr(self, attr_name):
