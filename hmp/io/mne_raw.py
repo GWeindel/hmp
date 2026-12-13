@@ -197,6 +197,7 @@ def _process_raw_dataset(recording, montage, centering_id, event_id, events_prov
     if preprocessing_fn is not None:
         data, events = preprocessing_fn(data, montage, events,
                    verbose, preprocessing_kwargs)
+        set_log_level(verbose)
     else:
         data, events = preprocessing.preprocess_data(data, montage, events,
                    verbose, preprocessing_kwargs)

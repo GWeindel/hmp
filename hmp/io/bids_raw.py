@@ -222,6 +222,7 @@ def _process_bids_dataset(recording, montage, centering_id, event_id, verbose,
     if preprocessing_fn is not None:
         data, events = preprocessing_fn(data, montage, events,
                    verbose, preprocessing_kwargs)
+        set_log_level(verbose)
     else:
         data, events = preprocessing.preprocess_data(data, montage, events,
                    verbose, preprocessing_kwargs)

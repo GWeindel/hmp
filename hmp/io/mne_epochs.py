@@ -155,6 +155,7 @@ def _process_epoch_dataset(recording, montage, verbose,
     if preprocessing_fn is not None:
         data, _ = preprocessing_fn(data, montage, None,
                    verbose, preprocessing_kwargs)
+        set_log_level(verbose)
     else:
         data, _ = preprocessing.preprocess_data(data, montage, None,
                    verbose, preprocessing_kwargs)
