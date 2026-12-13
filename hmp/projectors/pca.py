@@ -58,7 +58,7 @@ class PCA(Projector):
             self.n_comp = np.where(np.cumsum(explained_variance_ratio) >= self.n_comp)[0][0] + 1
             if self.verbose:
                 print(f"{self.n_comp} components retained, explaining "
-                      f"{np.cumsum(explained_variance_ratio)[self.n_comp - 1]:.5f}% variance")
+                      f"{np.cumsum(explained_variance_ratio)[self.n_comp - 1]*100:.1f}% variance")
         self.weights = pca_weights[:,:self.n_comp]
 
     def transform(self,
