@@ -4,8 +4,9 @@ This module provides functions for preprocessing either raw or epoched data
 """
 import numpy as np
 import xarray as xr
+from warnings import warn
 from mne import Epochs, EpochsArray, Info, pick_info, pick_types
-from mne.channels import DigMontage, make_dig_montage, make_standard_montage
+from mne.channels import DigMontage, make_standard_montage, get_builtin_montages
 from mne.epochs import EpochsFIF
 from mne.io.constants import FIFF
 from mne.io.fiff.raw import Raw
@@ -30,9 +31,11 @@ def preprocess_data(data: Raw | Epochs,
     ----------
     data : mne.Raw | mne.Epochs
         MNE Raw or epoched object
-    montage: str or mne.channels.DigMontage
-        Either an MNE DigMontage or a string for a bulit-in MNE montage (see
-        mne.channels.get_builtin_montages()) that is applied to all recordings.
+    montage : str | mne.channels.DigMontage | None
+        Montage to apply to the recordings. Can be an MNE DigMontage
+        or a string identifying a built-in MNE montage.
+        If None, the montage already present in the data is preserved.
+        If no montage is available, preprocessing continues without one.
     events: np.ndarray
         A 2D numpy array with dimension:
         event (one row per trigger) X description (sample, 0, trigger code)
@@ -75,13 +78,14 @@ def preprocess_data(data: Raw | Epochs,
     data = data.pick(preprocessing_kwargs["pick_channels"])
 
     # Apply the desired montage
-    if montage is not None:
-        data = _apply_montage(data, montage)
+    data = _apply_montage(data, montage)
 
     # Set the reference
     if preprocessing_kwargs["reference"] is not None:
-        if preprocessing_kwargs["reference"] == 'REST' and montage is None:
-            raise ValueError('Cannot use REST reference without a valid montage')
+        if preprocessing_kwargs["reference"] == "REST" and data.get_montage() is None:
+                raise ValueError(
+                    "Cannot use REST reference without a valid montage"
+                )
         data = data.set_eeg_reference(preprocessing_kwargs["reference"])
 
     # Resample here to fasten preprocessing steps, feed events to avoid
@@ -100,7 +104,7 @@ def _filtering_resampling(data, preprocessing_kwargs, events, verbose):
             obtained_sfreq = data.info["sfreq"] / decim
             max_lowpass = obtained_sfreq / 3.0
             if verbose is True or verbose in ["DEBUG","INFO"]:
-                print(f"Epoch data will be decimated by {decim} "
+                warn(f"Epoch data will be decimated by {decim} "
                       f"to achieve a sampling frequency of {obtained_sfreq}Hz")
         else:
             max_lowpass = preprocessing_kwargs['sfreq'] / 3.0
@@ -122,31 +126,41 @@ def _filtering_resampling(data, preprocessing_kwargs, events, verbose):
                                          events=events, verbose=verbose)
     return data, events
 
-
 def _apply_montage(data, montage):
-    montage = _create_montage(data.ch_names, montage)
-    # Correct for eventual capitalization differences
-    data.rename_channels({c:n for c,n in zip(data.ch_names,
-        [ch for ch in montage.ch_names if ch.lower() in\
-         [x.lower() for x in data.info["ch_names"]]])})
-    data.set_montage(montage)
-    return data
+    """Apply an explicit montage or preserve the existing one."""
+    if montage is None:
+        return data
 
-
-def _create_montage(ch_names, montage):
     if isinstance(montage, str):
-        montage = make_standard_montage(montage)
-    elif not isinstance(montage, DigMontage):
-        raise ValueError("Unrecognized montage object, should either be a string"
-                        "from one of the list in mne.channels.get_builtin_montages()"
-                        "or a mne.DigMontage")
-    pos = montage.get_positions()['ch_pos']
+        try:
+            montage = make_standard_montage(montage)
+        except ValueError:
+            raise ValueError(
+                f"{montage} should be one of {get_builtin_montages()}"
+            )
 
-    montage = make_dig_montage(
-        ch_pos={ch: pos[ch] for ch in ch_names},
-        coord_frame='head'
-    )
-    return montage
+    elif not isinstance(montage, DigMontage):
+        raise TypeError(
+            "Montage must be a string, DigMontage, or None."
+        )
+
+    # Correct capitalization differences
+    montage_names = {
+        ch.lower(): ch for ch in montage.ch_names
+    }
+
+    rename = {
+        ch: montage_names[ch.lower()]
+        for ch in data.ch_names
+        if ch.lower() in montage_names
+        and ch != montage_names[ch.lower()]
+    }
+
+    if rename:
+        data.rename_channels(rename)
+
+    data.set_montage(montage, on_missing="ignore")
+    return data
 
 def compute_csd(epoch_data: xr.Dataset,
                 info: Info):
