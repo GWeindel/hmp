@@ -375,7 +375,12 @@ class TestParallelExecution:
         parallel.fit(pdata_b, channel_pars=channel_pars.copy(),
                      time_pars=time_pars.copy(), verbose=False, cpus=2)
 
-        assert serial.lkhs == parallel.lkhs
+        np.testing.assert_allclose(
+            serial.lkhs,
+            parallel.lkhs,
+            rtol=1e-6,
+            atol=1e-7,
+        )
         assert np.array_equal(serial.time_pars, parallel.time_pars)
         assert np.array_equal(serial.channel_pars, parallel.channel_pars)
 

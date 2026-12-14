@@ -86,8 +86,8 @@ def _epoching_raw(data, events, stimulus_id, event_id, verbose, epoching_kwargs,
         row_events=stim,
         keep_first=categories,
     )
-    metadata_i.rename({x:f"{x}_time" for x in categories}, axis=1, inplace=True)
-    metadata_i.rename({f"first_{x}":x for x in categories}, axis=1, inplace=True)
+    metadata_i = metadata_i.rename({x:f"{x}_time" for x in categories}, axis=1)
+    metadata_i = metadata_i.rename({f"first_{x}":x for x in categories}, axis=1)
     cols_to_keep = [col for col in metadata_i if col not in [*stim,*list(event_id.keys())]]
     metadata_i = metadata_i[cols_to_keep]  # only keep event_names and rts
     metadata_i['event_name'] = ["/".join(x.split("/")[1:]) for x in metadata_i['event_name']]

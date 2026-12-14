@@ -1,6 +1,7 @@
 """Functions to transform the input data and the estimates."""
 
 import multiprocessing as mp
+import sys
 from typing import Callable
 
 import numpy as np
@@ -437,7 +438,4 @@ def _define_random_state(seed=None):
     return random_state
 
 def _get_mp_context():
-    available_methods = mp.get_all_start_methods()
-    for method in ["fork", "forkserver", "spawn"]:
-        if method in available_methods:
-            return mp.get_context(method)
+    return mp.get_context("forkserver" if sys.platform.startswith("linux") else "spawn")

@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 import numpy as np
-from mne import events_from_annotations, find_events, set_log_level
+from mne import Info, events_from_annotations, find_events, set_log_level
 from mne.channels import DigMontage
 from mne.io import read_raw_bdf, read_raw_fif
 from numpy.typing import DTypeLike
@@ -31,80 +31,88 @@ def read_mne_raw(# noqa: PLR0913, PLR0917
     preprocessing_fn: Optional[Callable] = None,
     verbose: bool | str = True,
     cpus: int = 1,
-) -> Dataset:
+) -> tuple[Dataset, Info]:
     """Read .bdf or .fif continuous recordings using MNE/MNE-BIDS functions.
 
     Parameters
     ----------
-    recordings: list
-        List of the paths to the recordings to load
+    recordings : list
+        List of the paths to the recordings to load.
     centering_id : dict
         Dictionary mapping stimulus description (keys) to event codes (values).
     event_id : dict
-        Dictionary mapping non-centering events description (keys) to event codes (values).
-    events_provided : list
-        list of np.ndarray, one per recording. Each np.array has:
-            1 row per event and
-            3 columns: [sample of the event, initial value of the channel, event code].
+        Dictionary mapping non-centering events description (keys) to event
+        codes (values).
+    events_provided : list of numpy.ndarray or None, optional
+        List of :class:`numpy.ndarray`, one per recording. Each array has
+        one row per event and 3 columns:
+        ``[sample of the event, initial value of the channel, event code]``.
         Used if automated event detection is not suitable.
-        Only works if a single recording is provided
-    subj_name : list
-        List of subject names
-    montage: str or mne.channels.DigMontage
-        Either an MNE DigMontage or a string for a bulit-in MNE montage (see
-        mne.channels.get_builtin_montages()) that is applied to all recordings.
-    preprocessing_kwargs: dict
-        arguments to be passed to the preprocessing functions. If no
-        'preprocessing_fn' is specified, only the following keys are relevant:
-            highpass : float
-                high pass filter provided to MNE's filtering function
-            lowpass : float
-                lowpass filter provided to MNE's filtering function
-            sfreq: float
-                Desired sampling frequency, can only be lower or equal to the one of the data.
-                The downsampling is performed on the raw data which can result in time jitter
-                in the event triggers. This is minimzed in HMP by providing the events to the
-                resampling function. Users who prefer to perform that at the epoch level can use
-                the 'decim' argument in epoching_kargs
-            reference: str
-                Electrodes or method to use for referencing (see mne.set_eeg_reference).
-                Average (common reference) or REST are highly recommended to fit HMP models.
-            pick_channels: list of str
-                Channels to use, can be list of channel names or 'eeg'/'meg'
-    epoching_kargs: dict
-        Dict of named arguments to be passed to the mne.Epoch class.
+    subj_name : list, optional
+        List of subject names.
+    montage : str or mne.channels.DigMontage, optional
+        Either an MNE DigMontage or a string for a built-in MNE montage (see
+        :func:`mne.channels.get_builtin_montages`) that is applied to all
+        recordings.
+    epoching_kwargs : dict, optional
+        Dict of named arguments to be passed to the :class:`mne.Epochs` class.
         Relevant keys:
-            proj : bool
-                Whether to apply projection. Default is False.
-            baseline : tuple or None
-                Baseline correction interval. Default is (None, 0).
-            detrend : int or None
-                Detrending parameter. Default is None.
-            on_missing : {'warn', 'ignore', 'raise'}
-                Behavior when events are missing. Default is 'warn'.
-            event_repeated : {'drop', 'merge'}
-                How to handle repeated events. Default is 'drop'.
-            reject_by_annotation : bool
-                Whether to reject epochs based on annotations. Default is False.
-            decim : int
-                Whether to downsample the epochs through decimation.
-    dtype: np.DTypeLike
-        Precision, use np.float32 or np.int64
-    preprocessing_fn: callable
-        A user defined function preprocessing the raw data before epoching.
-    cpus : int
-        How many cpus to use. If > 1 process several datasets in parallel
-    verbose : bool | str, default=True
-        Whether to display messages. also supports MNE logging syntax:
-        DEBUG, INFO, WARNING, ERROR, or CRITICAL
+
+        - ``proj`` : bool
+          Whether to apply projection. Default is False.
+        - ``baseline`` : tuple or None
+          Baseline correction interval. Default is (None, 0).
+        - ``detrend`` : int or None
+          Detrending parameter. Default is None.
+        - ``on_missing`` : {'warn', 'ignore', 'raise'}
+          Behavior when events are missing. Default is 'warn'.
+        - ``event_repeated`` : {'drop', 'merge'}
+          How to handle repeated events. Default is 'drop'.
+        - ``reject_by_annotation`` : bool
+          Whether to reject epochs based on annotations. Default is False.
+        - ``decim`` : int
+          Whether to downsample the epochs through decimation.
+    preprocessing_kwargs : dict, optional
+        Arguments to be passed to the preprocessing functions. If no
+        ``preprocessing_fn`` is specified, only the following keys are
+        relevant:
+
+        - ``highpass`` : float
+          High pass filter provided to MNE's filtering function.
+        - ``lowpass`` : float
+          Low pass filter provided to MNE's filtering function.
+        - ``sfreq`` : float
+          Desired sampling frequency, can only be lower or equal to the one
+          of the data. The downsampling is performed on the raw data which
+          can result in time jitter in the event triggers. This is minimized
+          in HMP by providing the events to the resampling function. Users
+          who prefer to perform that at the epoch level can use the ``decim``
+          argument in ``epoching_kwargs``.
+        - ``reference`` : str
+          Electrodes or method to use for referencing (see
+          :func:`mne.set_eeg_reference`). Average (common reference) or REST
+          are highly recommended to fit HMP models.
+        - ``pick_channels`` : list of str
+          Channels to use, can be a list of channel names or
+          ``'eeg'``/``'meg'``.
+    dtype : numpy.typing.DTypeLike, optional
+        Precision, use :class:`numpy.float32` or :class:`numpy.int64`.
+    preprocessing_fn : callable, optional
+        A user-defined function preprocessing the raw data before epoching.
+    verbose : bool or str, optional
+        Whether to display messages. Also supports MNE logging syntax:
+        ``DEBUG``, ``INFO``, ``WARNING``, ``ERROR``, or ``CRITICAL``.
+    cpus : int, optional
+        How many CPUs to use. If > 1, process several datasets in parallel.
 
     Returns
     -------
     epoch_data : xarray.Dataset
-        An xarray Dataset containing the processed EEG/MEG data, events, channels, and participants.
-        Metadata and epoch indices are preserved.
-    info: mne.Info
-        Mock info object containing channel positions for plotting with HMP functions
+        An xarray Dataset containing the processed EEG/MEG data, events,
+        channels, and participants. Metadata and epoch indices are preserved.
+    info : mne.Info
+        Info object recovered from the first recording, containing channel
+        positions, for plotting with HMP functions.
     """
     set_log_level(verbose)
     # Epoching defaults and check
@@ -197,6 +205,7 @@ def _process_raw_dataset(recording, montage, centering_id, event_id, events_prov
     if preprocessing_fn is not None:
         data, events = preprocessing_fn(data, montage, events,
                    verbose, preprocessing_kwargs)
+        set_log_level(verbose)
     else:
         data, events = preprocessing.preprocess_data(data, montage, events,
                    verbose, preprocessing_kwargs)

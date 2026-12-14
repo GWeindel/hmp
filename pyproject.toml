@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=45", "setuptools-scm[toml]>=6.2"]
+requires = ["setuptools>=77", "setuptools-scm[toml]>=6.2"]
 build-backend = "setuptools.build_meta"
 
 
@@ -13,7 +13,8 @@ authors = [
 ]
 description = "Package for fitting Hidden Multivariate pattern model to time-series"
 readme = "README.md"
-license = { file="LICENSE.md" }
+license = "BSD-3-Clause"
+license-files = ["LICENSE.md"]
 requires-python = ">=3.11"
 classifiers = [
     "Programming Language :: Python :: 3",
@@ -60,16 +61,25 @@ docs = [
 "Homepage" = "https://github.com/GWeindel/hmp"
 "Bug Tracker" = "https://github.com/GWeindel/hmp/issues"
 
-[tool.setuptools]
-packages = ["hmp"]
-obsoletes = ["hsmm_mvpy"]
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["hmp", "hmp.*"]
+namespaces = false
+
+[tool.setuptools.package-data]
+hmp = [
+    "simulation_parameters/*.fif",
+    "simulation_parameters/*.npy",
+    "simulation_parameters/label/*",
+    "simulation_parameters/surf/*",
+]
 
 [tool.setuptools_scm]
 version_file = "hmp/_version.py"
 
 
 [tool.ruff]
-exclude = ["_version.py", "experimental.py"]
+exclude = ["_version.py"]
 line-length = 100
 lint.select = ["E", "F", "W", "I", "N", "D", "PL", "ARG"]
 lint.ignore = ["PLR2004", "D107", "D105", "D102"]
