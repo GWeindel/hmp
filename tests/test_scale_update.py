@@ -180,9 +180,11 @@ def test_scale_for_mean_and_histogram_helpers():
     scale = scale_for_mean(pmf_of_scale, 37.25, (1e-3, 2000))
     assert np.isclose(pmf_mean(pmf_of_scale(scale)), 37.25, atol=1e-9)
     # below the reachable means: the smallest scale at which the pmf does not underflow
-    low = scale_for_mean(pmf_of_scale, -1, (1e-3, 2000))
+    with pytest.warns(RuntimeWarning, match="shortest mean"):
+        low = scale_for_mean(pmf_of_scale, -1, (1e-3, 2000))
     assert 1e-3 < low < 0.01 and np.isfinite(pmf_mean(pmf_of_scale(low)))
-    assert np.isclose(scale_for_mean(pmf_of_scale, 500, (1e-3, 2000)), 2000)
+    with pytest.warns(RuntimeWarning, match="longest mean"):
+        assert np.isclose(scale_for_mean(pmf_of_scale, 500, (1e-3, 2000)), 2000)
     assert np.isnan(pmf_mean(np.zeros(3)))
     hist = pmf_of_scale(12.0) * 50
     assert np.isclose(scale_for_histogram(pmf_of_scale, hist, (1e-3, 2000)), 12.0, rtol=1e-6)

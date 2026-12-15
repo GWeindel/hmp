@@ -1,5 +1,7 @@
 """Classes for several probability distributions (Gamma, Lognormal, Wald, Weibull)."""
 
+from warnings import warn
+
 import numpy as np
 from scipy.optimize import brentq, minimize_scalar
 from scipy.special import gamma as gamma_func
@@ -390,7 +392,7 @@ def scale_for_mean(pmf_of_scale, target: float, scale_bounds: tuple) -> float:
         The expected mean duration of the stage, in samples.
     scale_bounds : tuple
         Lower and upper bound for the scale. If the target lies outside the means that these
-        bounds give, the nearest bound is returned.
+        bounds give, the nearest bound is returned with a ``RuntimeWarning``.
 
     Returns
     -------
@@ -402,10 +404,13 @@ def scale_for_mean(pmf_of_scale, target: float, scale_bounds: tuple) -> float:
             return pmf_mean(pmf_of_scale(np.exp(log_scale))) - target
 
     low, high = _finite_log_bounds(gap, scale_bounds)
-    if not gap(low) < 0:
-        return float(np.exp(low))
-    if not gap(high) > 0:
-        return float(np.exp(high))
+    for log_scale, reachable, side in ((low, gap(low) < 0, "shortest"),
+                                       (high, gap(high) > 0, "longest")):
+        if not reachable:
+            warn(f"The expected stage duration ({target:.3g} samples) is beyond the {side} "
+                 "mean the stage distribution can reach (for example right at the minimum "
+                 "duration). The scale is set to its bound.", RuntimeWarning, stacklevel=2)
+            return float(np.exp(log_scale))
     return float(np.exp(brentq(gap, low, high, xtol=1e-12, rtol=1e-14)))
 
 
