@@ -14,7 +14,10 @@
 import os
 import sys
 
-sys.path.insert(0, os.path.abspath(".."))
+from pathlib import Path
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(PROJECT_ROOT))
 
 
 # -- Project information -----------------------------------------------------
@@ -25,7 +28,7 @@ author = "Gabriel Weindel, Maarten Schermer, Raoul Schram, Leendert van Maanen, 
 
 
 # The full version, including alpha/beta/rc tags
-release = '1.0.0-b.4'
+release = '1.0.0-b.5'
 
 # -- General configuration ---------------------------------------------------
 
@@ -75,5 +78,6 @@ html_theme_options = {
 # relative to this directory. They are copied after the builtin static files,
 # so a file named "default.css" will overwrite the builtin "default.css".
 # html_static_path = ['_static']
-napoleon_use_param = Truehtml_logo = "images/logos/logo.png"
+napoleon_use_param = True
+html_logo = "images/logos/logo.png"
 
