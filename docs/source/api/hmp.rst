@@ -65,6 +65,21 @@ PatternData module
    :show-inheritance:
    :undoc-members:
 
+Noise model module
+------------------
+
+.. automodule:: hmp.noise
+   :members:
+   :show-inheritance:
+   :undoc-members:
+
+Overlap model module
+--------------------
+
+.. automodule:: hmp.overlap
+   :members:
+   :show-inheritance:
+   :undoc-members:
 
 Leave-one-out cross-validation module
 -------------------------------------

@@ -503,8 +503,9 @@ def plot_loocv(  # noqa # Refactor?
     pvals : bool
         Whether to display the pvalue with the associated test
     test : str
-        which statistical test to compute for the difference in LOOCV-likelihood (one sample t-test
-        or sign test)
+        which statistical test to compute for the difference in LOOCV-likelihood: one-sided one
+        sample t-test ("t-test"), sign test ("sign"), or one-sided Wilcoxon signed-rank test
+        ("wilcoxon", the selection rule of ``hmp.crossvalidation.loo.select_n_events``)
     figsize : list | tuple | ndarray
         Length and heigth of the matplotlib plot
     indiv : bool
@@ -528,8 +529,10 @@ def plot_loocv(  # noqa # Refactor?
             from statsmodels.stats.descriptivestats import sign_test  # noqa: PLC0415
         elif test == "t-test":
             from scipy.stats import ttest_1samp  # noqa: PLC0415
+        elif test == "wilcoxon":
+            from scipy.stats import wilcoxon  # noqa: PLC0415
         else:
-            raise ValueError("Expected sign or t-test argument to test parameter")
+            raise ValueError("Expected sign, t-test or wilcoxon argument to test parameter")
     if ax is None:
         fig, ax = plt.subplots(1, 2, figsize=figsize)
         return_ax = False
@@ -555,6 +558,8 @@ def plot_loocv(  # noqa # Refactor?
                 pvalues.append((sign_test(diff_tmp[-1])))
             elif test == "t-test":
                 pvalues.append((ttest_1samp(diffs[-1], 0, alternative="greater")))
+            elif test == "wilcoxon":
+                pvalues.append((wilcoxon(diffs[-1], alternative="greater")))
 
     # first plot
     if mean:

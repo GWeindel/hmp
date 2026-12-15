@@ -62,10 +62,10 @@ class BaseData:
 
     data: xr.DataArray
 
-    def crop_reject_epochs(self, duration_id: str = 'response_time',
+    def crop_reject_epochs(self, duration_id: str = 'response_time', # noqa: PLR0912
                            offsets: tuple = (0,0), center: bool = True,
                            min_duration: float = 0, max_duration: float | None = None,
-                           reject_amplitude = np.inf, verbose=True):
+                           reject_amplitude = np.inf, verbose=True, history: float = 0):
         """
         Crop and reject epochs, typically before projection.
 
@@ -92,6 +92,18 @@ class BaseData:
         reject_amplitude : float, optional
             Amplitude threshold for rejecting noisy epochs.
             Default = Inf
+        verbose : bool, optional
+            Whether to print a summary of the rejections. Default = True
+        history : float, optional
+            Seconds of pre-trial data to keep before the start of ``offsets``, used as filter
+            history by a noise model (see ``hmp.patterndata.PatternData``). These samples are
+            kept through centering, projection and the variance operations, but no event is
+            placed in them. The noise model needs at least as many history samples as its
+            order, for example 0.2 s for an order of 20 at 100 Hz. The epochs must start at
+            least ``offsets[0] + history`` seconds before time 0. With a history, both offsets
+            must be at least half the pattern width (for example 0.025 s for the default 50 ms
+            pattern), otherwise ``PatternData.from_basedata`` raises an error. Default = 0 (no
+            history, as in earlier versions).
         """
         self._check_order(projected=False)
         if duration_id is not None:
@@ -101,6 +113,17 @@ class BaseData:
             offsets = (offsets, offsets)
         if (np.array(offsets) < 0).any():
             raise ValueError('offsets should be positive')
+        if history < 0:
+            raise ValueError('history should be positive')
+        if history > 0 and min(offsets) == 0:
+            warn("A history needs offsets of at least half the pattern width on both sides "
+                 "(for example 0.025 s for the default 50 ms pattern). Without them "
+                 "PatternData.from_basedata will raise an error.")
+        if history > 0:
+            # the history is kept in front of the padding, it is removed again with the
+            # padding before cross-correlation
+            offsets = (offsets[0] + history, offsets[1])
+            self.data.attrs["history"] = history
         self.data.attrs.update({
             "offset_start": offsets[0],
             "offset_end": offsets[1],
@@ -111,7 +134,7 @@ class BaseData:
         self.max_duration = max_duration
         self.reject_amplitude = reject_amplitude
 
-        if self.max_duration is float('Inf') or self.max_duration is None:
+        if self.max_duration is None or np.isinf(self.max_duration):
             self.max_duration = int(self.data.sample.max()) / self.data.sfreq\
                                     - offsets[1]
         if self.min_duration == 0 or self.min_duration is None:
@@ -155,7 +178,7 @@ class BaseData:
         self.projector = projector
 
     def apply_variance_ops(self, whiten: bool = True, common_variance: bool = False,
-                            standardize_recording: bool = False):
+                            standardize_recording: bool = False, include_history: bool = True):
         """
         Apply three variance operators, typically after projection.
 
@@ -168,11 +191,18 @@ class BaseData:
         standardize_recording: bool, optional
             Divide each component for each recording by its standard deviation
             Default = False
+        include_history: bool, optional
+            Only matters if a pre-trial history was kept (``history`` in
+            ``crop_reject_epochs``). If True, the standard deviations are computed over the
+            history and the trial together, so both are z-scored with the same value. If False,
+            the history samples are left out of the computation (they are still divided by
+            the same value). Default = True
         """
         self._check_order(projected=True)
         self.whiten = whiten
         self.common_variance = common_variance
         self.standardize_recording = standardize_recording
+        self.include_history = include_history
         self._apply_variance_ops()
 
     def pca_and_variance(self, n_comp: float = None, method_pca: str='svd',
@@ -227,17 +257,25 @@ class BaseData:
     def _apply_variance_ops(self):
         """Apply one or more variance operations."""
         if self.whiten and not self.standardize_recording:
-            self.data /= self.data.std(['trial','sample'], skipna=True)
+            self.data /= self._variance_reference().std(['trial','sample'], skipna=True)
         elif self.standardize_recording:
             self.data = self.data.unstack()
-            self.data /= self.data.std(['epoch','sample'], skipna=True)
+            self.data /= self._variance_reference().std(['epoch','sample'], skipna=True)
             self.data = self.data.stack(trial=['recording','epoch'])\
                 .dropna("trial", how="all")
         else:
-            self.data /= self.data.std(..., skipna=True)
+            self.data /= self._variance_reference().std(..., skipna=True)
 
         if self.common_variance:
-            self.data /= self.data.std(['component','sample'], skipna=True)
+            self.data /= self._variance_reference().std(['component','sample'], skipna=True)
+
+    def _variance_reference(self):
+        """Return the data used for standard deviations, without the history if requested."""
+        history = self.data.attrs.get("history", 0)
+        if history == 0 or getattr(self, "include_history", True):
+            return self.data
+        first_kept = -int(np.rint((self.data.offset_start - history) * self.data.sfreq))
+        return self.data.where(self.data.sample >= first_kept)
 
 
     def _crop_reject_epochs(self, #noqa: PLR0912
@@ -390,7 +428,8 @@ def default( # noqa: PLR0913, PLR0917
             whiten: bool = True,
             common_variance: bool = False,
             standardize_recording: bool = False,
-            verbose: bool = True
+            verbose: bool = True,
+            history: float = 0,
     ):
     """
     Create a BaseData instance from data from io.
@@ -445,6 +484,9 @@ def default( # noqa: PLR0913, PLR0917
         Default = False
     verbose:
         Provide feedback on the different operations
+    history : float, optional
+        Seconds of pre-trial data to keep as filter history for a noise model, see
+        ``BaseData.crop_reject_epochs``. Default = 0 (no history)
 
     Returns
     -------
@@ -460,7 +502,8 @@ def default( # noqa: PLR0913, PLR0917
         min_duration=min_duration,
         max_duration=max_duration,
         reject_amplitude=reject_amplitude,
-        verbose=verbose
+        verbose=verbose,
+        history=history,
     )
 
     base_data.project(PCA(n_comp=n_comp))

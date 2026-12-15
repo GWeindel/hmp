@@ -9,6 +9,7 @@ from . import (
     estimators,
     io,
     models,
+    noise,
     patterndata,
     patterns,
     projectors,
@@ -24,5 +25,5 @@ except PackageNotFoundError:
 
 __all__ = ["basedata", "patterndata", "projectors", "models",
            "simulations", "utils", "visu", "io", "patterns",
-           "distributions" ,"crossvalidation", "estimators",
+           "distributions" ,"crossvalidation", "estimators", "noise",
            "__version__"]
