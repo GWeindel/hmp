@@ -123,3 +123,14 @@ def test_padding_warning_matches_trial_series():
         for start, end in ((before - 1, after), (before, after - 1)):
             with pytest.warns(UserWarning, match="not padded"):
                 cross_correlation(data, template, start, end)
+
+
+def test_infinite_max_duration_is_no_limit():
+    """max_duration=np.inf behaves like the default (no upper limit)."""
+    kept = []
+    for max_duration in (None, np.inf):
+        bd = hmp.basedata.from_io(epochs())
+        bd.crop_reject_epochs(duration_id="response_time", offsets=OFFSETS,
+                              max_duration=max_duration, verbose=False)
+        kept.append((bd.max_duration, bd.data.sizes))
+    assert np.isfinite(kept[1][0]) and kept[0] == kept[1]

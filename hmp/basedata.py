@@ -134,7 +134,7 @@ class BaseData:
         self.max_duration = max_duration
         self.reject_amplitude = reject_amplitude
 
-        if self.max_duration is float('Inf') or self.max_duration is None:
+        if self.max_duration is None or np.isinf(self.max_duration):
             self.max_duration = int(self.data.sample.max()) / self.data.sfreq\
                                     - offsets[1]
         if self.min_duration == 0 or self.min_duration is None:
