@@ -100,8 +100,10 @@ class BaseData:
             kept through centering, projection and the variance operations, but no event is
             placed in them. The noise model needs at least as many history samples as its
             order, for example 0.2 s for an order of 20 at 100 Hz. The epochs must start at
-            least ``offsets[0] + history`` seconds before time 0. Default = 0 (no history,
-            as in earlier versions).
+            least ``offsets[0] + history`` seconds before time 0. With a history, both offsets
+            must be at least half the pattern width (for example 0.025 s for the default 50 ms
+            pattern), otherwise ``PatternData.from_basedata`` raises an error. Default = 0 (no
+            history, as in earlier versions).
         """
         self._check_order(projected=False)
         if duration_id is not None:
@@ -113,6 +115,10 @@ class BaseData:
             raise ValueError('offsets should be positive')
         if history < 0:
             raise ValueError('history should be positive')
+        if history > 0 and min(offsets) == 0:
+            warn("A history needs offsets of at least half the pattern width on both sides "
+                 "(for example 0.025 s for the default 50 ms pattern). Without them "
+                 "PatternData.from_basedata will raise an error.")
         if history > 0:
             # the history is kept in front of the padding, it is removed again with the
             # padding before cross-correlation

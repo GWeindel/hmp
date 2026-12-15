@@ -309,11 +309,14 @@ def cross_correlation(
     durations = np.zeros(n_trials, int)
     crossc = np.zeros([n_samples*n_trials, n_dims])*np.nan
 
-    min_offset = np.ceil(len(template)/2)
-    if offset_start < min_offset or offset_end < min_offset:
+    # the window of position t starts width // 2 samples before t (scipy "same" mode), so the
+    # trial needs width // 2 samples before it and (width - 1) // 2 after it
+    min_start, min_end = len(template) // 2, (len(template) - 1) // 2
+    if offset_start < min_start or offset_end < min_end:
         warn("Data was not padded, distortion in the crosscorrelation at the edge of the trials "
              "is likely. Use the offsets argument in basedata with offsets of at least "
-             f"{int(min_offset)} samples given sampling frequency")
+             f"{min_start} samples before and {min_end} samples after the trials given "
+             "sampling frequency")
 
     for trial in range(n_trials):
         # Identify nan (samples outside of duration)
