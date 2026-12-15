@@ -8,6 +8,7 @@ import xarray as xr
 from scipy.stats import multivariate_normal
 
 from hmp.models import EventModel
+from hmp.models.event import whitened_topographies
 from hmp.noise import VARNoise, default_order, lag_moments, least_squares_var
 from hmp.patterndata import PatternData, _adjust_template, select_indices
 from hmp.patterns import HalfSine
@@ -192,3 +193,19 @@ def test_whitened_fit_and_subsets():
         assert np.array_equal(sub.observed[rows_new], wdata.observed[rows_old])
         assert np.array_equal(sub.cross_corr[rows_new], wdata.cross_corr[rows_old])
     assert sub.self_terms is wdata.self_terms and sub.noise is wdata.noise
+
+
+def test_whitened_topographies_without_posterior_mass():
+    """An event without posterior mass keeps its topography instead of failing (one-event fits)."""
+    mags = [np.array([3.0, 0.0])]
+    pdata, _ = toy_data(n_trials=6, seed=5, mags=mags, min_dur=40, max_dur=70)
+    wdata = VARNoise(order=4).fit(pdata).whiten(pdata)
+    trials = np.arange(len(wdata.starts))
+    max_dur = int(np.max(wdata.durations.values))
+    probs = np.zeros((len(trials), max_dur, 1))
+    current = np.array([[0.5, -0.2]])
+    assert np.array_equal(whitened_topographies(wdata, probs, trials, current), current)
+    assert np.array_equal(whitened_topographies(wdata, probs, trials), np.zeros((1, 2)))
+    probs[:, 10, 0] = 1.0
+    omega = whitened_topographies(wdata, probs, trials, current)
+    assert np.all(np.isfinite(omega)) and not np.array_equal(omega, current)

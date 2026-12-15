@@ -710,7 +710,8 @@ class EventModel(BaseModel):
                                                       pair_counts, current_channel_pars)
             self.overlap_diagnostics[status] = self.overlap_diagnostics.get(status, 0) + 1
         elif pattern_data.self_terms is not None:
-            channel_pars = whitened_topographies(pattern_data, ep, subset_epochs)
+            channel_pars = whitened_topographies(pattern_data, ep, subset_epochs,
+                                                 current_channel_pars)
         if self.scale_update == "exact":
             time_pars = self.exact_scale_parameters(
                 pattern_data, eventprobs, subset_epochs, stage_hist
@@ -1659,7 +1660,10 @@ def whitened_log_evidence(
 
 
 def whitened_topographies(
-    pattern_data: PatternData, eventprobs: np.ndarray, subset_epochs: np.ndarray
+    pattern_data: PatternData,
+    eventprobs: np.ndarray,
+    subset_epochs: np.ndarray,
+    current: np.ndarray | None = None,
 ) -> np.ndarray:
     """
     Update the topographies for whitened data (exact M step, no overlap terms).
@@ -1677,6 +1681,10 @@ def whitened_topographies(
         ``subset_epochs`` (in that order).
     subset_epochs : np.ndarray
         Indices of the trials.
+    current : np.ndarray, optional
+        2D array (n_events, n_comp), the current topographies. An event without posterior mass
+        (for example under a starting point that makes every trial impossible) has no
+        information, so it keeps its current topography (zeros if ``current`` is None).
 
     Returns
     -------
@@ -1684,7 +1692,13 @@ def whitened_topographies(
         2D array (n_events, n_comp).
     """
     num, den = _whitened_sums(pattern_data, eventprobs, subset_epochs)
-    return np.stack([np.linalg.solve(den[i], num[i]) for i in range(len(num))])
+    omega = np.zeros(num.shape) if current is None else np.array(current, dtype=np.float64)
+    for i in range(len(num)):
+        try:
+            omega[i] = np.linalg.solve(den[i], num[i])
+        except np.linalg.LinAlgError:
+            continue
+    return omega
 
 
 def _whitened_sums(pattern_data, eventprobs, subset_epochs):
