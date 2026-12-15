@@ -15,10 +15,14 @@ What it does:
    updated from the trials in 3 rounds, and the exact overlap model. The order is shorter than
    the default of 200 ms because these data are low-pass filtered at 35 Hz. Above 35 Hz there is
    almost no power left, and a long VAR then whitens with very large coefficients.
+   With the noise model the fit has more local optima, so it uses 10 starting points
+   (``N_STARTS``). A single start can end in a clearly worse solution on these data. The random
+   starts are not seeded, so a run can still end in the worse solution now and then (1 of 7
+   runs in our tests). The better solution ends with a full log-likelihood near -205,569.
 4. Prints and plots the mean stage durations of both fits side by side.
 
 On these data the overlap model has only 4 states per time point, so the whole example takes
-about ten seconds on a laptop, with or without numba (``pip install "hmp[fast]"``).
+about a minute on a laptop, with or without numba (``pip install "hmp[fast]"``).
 """
 
 import os
@@ -36,6 +40,7 @@ from hmp.models import EventModel  # noqa: E402
 from hmp.noise import VARNoise  # noqa: E402
 
 N_EVENTS = 4
+N_STARTS = 10  # starting points of the fit with the noise model
 BASE = ("https://files.osf.io/v1/resources/29tgr/providers/github/results/replication/"
         "SAT_data/processed_500Hz_{:04d}_epo.fif")
 
@@ -78,7 +83,8 @@ def main(folder="sample_data/eeg", figure="stage_durations.png"):
 
     current = EventModel(n_events=N_EVENTS)
     noise = EventModel(n_events=N_EVENTS, location=60, location_mode="renormalize",
-                       scale_update="exact", noise=VARNoise(order=10), noise_rounds=3)
+                       scale_update="exact", noise=VARNoise(order=10), noise_rounds=3,
+                       starting_points=N_STARTS)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         current.fit(data, verbose=False)
