@@ -151,6 +151,15 @@ class EventModel(BaseModel):
         and the number raised per round is in ``noise_log["n_sigma_raised"]``. Use 0 to keep
         the noise model fixed (for example one fitted on the pre-trial history with
         ``VARNoise.fit(source="history")``). Default is 3.
+
+        What the fit reports with noise rounds: ``noise_log["F"]`` holds the full
+        log-likelihood after the first EM fit and after every round, and
+        ``noise_log["em_iterations"]`` the number of EM iterations of each of these fits. The
+        attributes ``traces``, ``estimation_result.n_iterations`` and
+        ``estimation_result.converged`` describe only the last EM refit. With several
+        ``starting_points``, the best start is chosen on the likelihood of the first EM fit
+        (under the starting noise model), and only that start gets the noise rounds, so
+        ``estimation_result.diagnostics["lkhs"]`` then holds only the last refit.
     """
 
     # test hook: keep only overlap pairs up to this many events apart (None = all, the exact model)
