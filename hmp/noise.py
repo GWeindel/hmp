@@ -35,6 +35,10 @@ import numpy as np
 from hmp.overlap import cross_terms
 from hmp.patterndata import PatternData
 
+#: Eigenvalues of the innovation covariance below this fraction of its mean variance count as
+#: zero. The first fit on the data refuses such a covariance, the noise rounds raise them.
+SIGMA_RTOL = 1e-8
+
 
 def default_order(sfreq: float) -> int:
     """
@@ -132,6 +136,54 @@ def least_squares_var(moments: np.ndarray, n_samples: int, n_comp: int):
     return coefs, sigma
 
 
+def sigma_floor(sigma: np.ndarray) -> float:
+    """
+    Return the smallest eigenvalue accepted for an innovation covariance.
+
+    Parameters
+    ----------
+    sigma : np.ndarray
+        2D array (n_comp, n_comp), an innovation covariance.
+
+    Returns
+    -------
+    float
+        ``SIGMA_RTOL`` times the mean variance (trace divided by the number of components).
+    """
+    return SIGMA_RTOL * max(float(np.trace(sigma)) / sigma.shape[0], 0.0)
+
+
+def project_covariance(sigma: np.ndarray, floor: float) -> tuple[np.ndarray, int]:
+    """
+    Return the nearest covariance whose eigenvalues are at least ``floor``.
+
+    In exact arithmetic the least-squares innovation covariance is positive semi-definite. The
+    noise rounds compute it from expected residual moments, so round-off can make it singular
+    or slightly indefinite. Eigenvalues below ``floor`` are raised to ``floor``, the others and
+    all eigenvectors are kept.
+
+    Parameters
+    ----------
+    sigma : np.ndarray
+        Symmetric 2D array (n_comp, n_comp).
+    floor : float
+        Smallest eigenvalue to keep. Use the same value in every noise round.
+
+    Returns
+    -------
+    sigma : np.ndarray
+        The projected covariance (``sigma`` itself if nothing had to be raised).
+    n_raised : int
+        Number of eigenvalues that were raised.
+    """
+    eigval, eigvec = np.linalg.eigh(sigma)
+    n_raised = int(np.sum(eigval < floor))
+    if n_raised == 0:
+        return sigma, 0
+    projected = (eigvec * np.maximum(eigval, floor)) @ eigvec.T
+    return 0.5 * (projected + projected.T), n_raised
+
+
 def inverse_sqrt(matrix: np.ndarray) -> np.ndarray:
     """
     Return the symmetric inverse square root of a positive definite matrix.
@@ -213,7 +265,8 @@ class VARNoise:
         Raises
         ------
         ValueError
-            If the data hold no series or a history shorter than the order.
+            If the data hold no series or a history shorter than the order, or if the innovation
+            covariance is singular (fewer independent dimensions in the data than components).
         """
         order = default_order(pattern_data.sfreq) if self.order is None else int(self.order)
         _check_history(pattern_data, order)
@@ -229,9 +282,20 @@ class VARNoise:
                                              starts + pattern_data.history - 1, order, order)
         else:
             raise ValueError(f"source must be 'trials' or 'history', got {source!r}.")
+        n_comp = pattern_data.series.shape[1]
+        try:
+            coefs, sigma = least_squares_var(moments, n_samples, n_comp)
+            n_small = int(np.sum(np.linalg.eigvalsh(sigma) < sigma_floor(sigma)))
+            detail = f"{n_small} of {n_comp} eigenvalues of its covariance are near zero"
+        except np.linalg.LinAlgError:  # the lagged moments themselves are singular
+            n_small, detail = n_comp, "its lagged moments are singular"
+        if n_small:
+            raise ValueError(
+                f"The VAR noise model cannot be fitted: {detail}. The data have fewer "
+                "independent dimensions than components, for example more PCs than the rank of "
+                "one participant's data. Use fewer components or fit on more data.")
         self.order = order
-        self.coefs, self.sigma = least_squares_var(moments, n_samples,
-                                                   pattern_data.series.shape[1])
+        self.coefs, self.sigma = coefs, sigma
         self.info = {"n_samples": n_samples, "source": source}
         return self
 

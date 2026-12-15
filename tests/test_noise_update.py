@@ -145,6 +145,7 @@ def test_full_fit_never_lowers_f(seed):
         model.fit(wdata, verbose=False)
     log = model.noise_log
     assert len(log["F"]) == 4 and log["n_assert_fired"] == 0
+    assert log["n_sigma_raised"] == [0, 0, 0]  # well-conditioned noise, no projection
     assert np.all(np.diff(log["F"]) >= -1e-9 * np.abs(log["F"][:-1]))
     assert np.all(np.array(log["F_after_noise"]) >= np.array(log["F"][:-1]) - 1e-9)
     traces = model.traces.ravel()

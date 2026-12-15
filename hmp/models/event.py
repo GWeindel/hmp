@@ -25,7 +25,14 @@ from hmp.distributions import (
 from hmp.estimators.base import BaseEstimator
 from hmp.estimators.em import EMEstimator, worker_estim_probs
 from hmp.models.base import BaseModel
-from hmp.noise import VARNoise, expected_moments, least_squares_var, template_tables
+from hmp.noise import (
+    VARNoise,
+    expected_moments,
+    least_squares_var,
+    project_covariance,
+    sigma_floor,
+    template_tables,
+)
 from hmp.overlap import (
     STATE_LIMIT,
     STATE_WARNING,
@@ -139,8 +146,11 @@ class EventModel(BaseModel):
         exact least-squares VAR (same order), and refits the event parameters with EM. Each
         round is an exact maximization step, so the full log-likelihood cannot drop. A drop
         larger than round-off is counted in ``noise_log["n_assert_fired"]`` (expected 0).
-        Use 0 to keep the noise model fixed (for example one fitted on the pre-trial history
-        with ``VARNoise.fit(source="history")``). Default is 3.
+        If round-off makes the innovation covariance singular, its eigenvalues below a fixed
+        floor (``hmp.noise.sigma_floor`` of the starting covariance) are raised to the floor,
+        and the number raised per round is in ``noise_log["n_sigma_raised"]``. Use 0 to keep
+        the noise model fixed (for example one fitted on the pre-trial history with
+        ``VARNoise.fit(source="history")``). Default is 3.
     """
 
     # test hook: keep only overlap pairs up to this many events apart (None = all, the exact model)
@@ -904,11 +914,15 @@ class EventModel(BaseModel):
         channel_pars, time_pars = result.channel_pars, result.time_pars
         full = self.full_log_likelihood(pattern_data, channel_pars, time_pars, groups, cpus)
         log = {"F": [full], "F_after_noise": [], "n_assert_fired": 0,
-               "em_iterations": [int(result.n_iterations)]}
+               "em_iterations": [int(result.n_iterations)], "n_sigma_raised": []}
+        # one floor for all rounds, so the projection does not change from round to round
+        floor = sigma_floor(self.noise.sigma)
         for _ in range(self.noise_rounds):
             moments, n_samples = self._residual_moments(pattern_data, channel_pars, time_pars,
                                                         groups, tables, cpus)
             coefs, sigma = least_squares_var(moments, n_samples, pattern_data.cross_corr.shape[1])
+            sigma, n_raised = project_covariance(sigma, floor)
+            log["n_sigma_raised"].append(n_raised)
             noise = VARNoise(order=order, coefs=coefs, sigma=sigma,
                              info={"source": "least squares on the trials"})
             pattern_data = noise.whiten(pattern_data)

@@ -9,7 +9,14 @@ from scipy.stats import multivariate_normal
 
 from hmp.models import EventModel
 from hmp.models.event import whitened_topographies
-from hmp.noise import VARNoise, default_order, lag_moments, least_squares_var
+from hmp.noise import (
+    VARNoise,
+    default_order,
+    lag_moments,
+    least_squares_var,
+    project_covariance,
+    sigma_floor,
+)
 from hmp.patterndata import PatternData, _adjust_template, select_indices
 from hmp.patterns import HalfSine
 
@@ -209,3 +216,31 @@ def test_whitened_topographies_without_posterior_mass():
     probs[:, 10, 0] = 1.0
     omega = whitened_topographies(wdata, probs, trials, current)
     assert np.all(np.isfinite(omega)) and not np.array_equal(omega, current)
+
+
+def test_project_covariance():
+    """Small or negative eigenvalues are raised to the floor, a good covariance is unchanged."""
+    rng = np.random.default_rng(2)
+    vecs = np.linalg.qr(rng.standard_normal((3, 3)))[0]
+    sigma = (vecs * np.array([2.0, 1.0, -1e-12])) @ vecs.T
+    floor = sigma_floor(sigma)
+    projected, n_raised = project_covariance(sigma, floor)
+    assert n_raised == 1
+    assert np.isclose(np.linalg.eigvalsh(projected)[0], floor)
+    assert np.allclose(np.linalg.eigvalsh(projected)[1:], [1.0, 2.0])
+    good = (vecs * np.array([2.0, 1.0, 0.5])) @ vecs.T
+    same, n_raised = project_covariance(good, sigma_floor(good))
+    assert n_raised == 0 and same is good
+
+
+def test_singular_noise_fit_is_refused():
+    """Data with fewer independent dimensions than components give a clear error."""
+    mags = [np.array([3.0, 0.0])]
+    for make in ("copy", "lag"):
+        pdata, _ = toy_data(n_trials=6, seed=6, mags=mags, min_dur=40, max_dur=70)
+        if make == "copy":  # the lagged moments are singular
+            pdata.series[:, 1] = pdata.series[:, 0]
+        else:  # the second component is the first one, one sample later
+            pdata.series[1:, 1] = pdata.series[:-1, 0]
+        with pytest.raises(ValueError, match="cannot be fitted"):
+            VARNoise(order=1).fit(pdata)
