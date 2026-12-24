@@ -1,5 +1,7 @@
 """Tests for the estimation interface."""
 
+import warnings
+
 import numpy as np
 import pytest
 from test_io import init_data
@@ -150,6 +152,16 @@ class TestEMEstimator:
         assert em.max_iteration == 500
         assert em.min_iteration == 5
         assert em.n_cor == 10
+
+    def test_fit_keeps_caller_warning_filters(self, pdata):
+        """Fitting must not wipe the warning filters set by the caller."""
+        pdata_b, n_events = pdata
+
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", message="caller filter")
+            filters = list(warnings.filters)
+            EventModel(n_events=n_events).fit(pdata_b, verbose=False)
+            assert warnings.filters == filters
 
 
 class TestEstimatorInjection:

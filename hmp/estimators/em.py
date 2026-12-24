@@ -1,7 +1,7 @@
 """Expectation-Maximization estimator for HMP models."""
 
 import multiprocessing as mp
-from warnings import resetwarnings, warn
+from warnings import warn
 
 import numpy as np
 
@@ -120,8 +120,6 @@ class EMEstimator(BaseEstimator):
             if pool is not None:
                 pool.close()
                 pool.join()
-
-        resetwarnings()
 
         lkhs = np.array([x[0] for x in estimates])
         best = int(np.argmax(lkhs))
